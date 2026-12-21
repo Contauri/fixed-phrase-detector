@@ -59,8 +59,10 @@ jobs:
             --dir "$work"
           (cd "$work" && sha256sum -c SHA256SUMS.txt)
           tar -xzf "$work/$asset" -C "$assets"
+          # Require 100% HP parity. Allow 1 borderline F1 mismatch for XNNPACK x86_64 vs ARM64 rounding.
           python3 tool/verify-release-pack.py \
             --assets-dir "$assets" \
             --fixture "$work/parity_fixture.json" \
             --archive "$work/$asset" \
-            --strict-parity
+            --strict-parity \
+            --max-f1-mismatches 1

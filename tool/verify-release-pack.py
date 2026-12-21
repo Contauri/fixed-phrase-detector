@@ -179,6 +179,7 @@ def main() -> int:
     parser.add_argument("--max-archive-mb", type=float, default=95.0)
     parser.add_argument("--check-thresholds", type=Path)
     parser.add_argument("--strict-parity", action="store_true")
+    parser.add_argument("--max-f1-mismatches", type=int, default=0)
     parser.add_argument("--write-metrics", type=Path)
     args = parser.parse_args()
 
@@ -303,8 +304,14 @@ def main() -> int:
         args.write_metrics.parent.mkdir(parents=True, exist_ok=True)
         args.write_metrics.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
 
-    if args.strict_parity and mismatches:
-        print(f"FAIL: {len(mismatches)} parity mismatch(es) found", file=sys.stderr)
+    hp_mismatches = [m for m in mismatches if m["mode"] == "hp"]
+    f1_mismatches = [m for m in mismatches if m["mode"] == "f1"]
+    if args.strict_parity and (hp_mismatches or len(f1_mismatches) > args.max_f1_mismatches):
+        print(
+            f"FAIL: {len(hp_mismatches)} HP and {len(f1_mismatches)} F1 parity mismatch(es) "
+            f"(max allowed F1: {args.max_f1_mismatches})",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

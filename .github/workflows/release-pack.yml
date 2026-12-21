@@ -84,7 +84,7 @@ jobs:
             --write-metrics "$out/metrics.json"
           )
           if [[ "$STRICT_PARITY" == 'true' ]]; then
-            flags+=(--strict-parity)
+            flags+=(--strict-parity --max-f1-mismatches 1)
           fi
           python3 tool/verify-release-pack.py "${flags[@]}"
           (cd "$out" && sha256sum "$out_asset" parity_fixture.json metrics.json > SHA256SUMS.txt)
