@@ -15,7 +15,7 @@ if [[ ! "$version" =~ ^v[0-9]+$ ]]; then
 fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ship_dir="$repo_root/checkpoints/ship"
+ship_dir="${SHIP_DIR:-$repo_root/checkpoints/ship}"
 repo="${GITHUB_REPO:-Contauri/fixed-phrase-detector}"
 tag="${version}"
 asset="contauri-mwe-model-${version}.tar.gz"

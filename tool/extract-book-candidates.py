@@ -166,6 +166,7 @@ def main() -> int:
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--thresholds", default=REPO_ROOT / "config" / "thresholds.json", type=Path)
     parser.add_argument("--sentences-dir", default=REPO_ROOT / "data" / "books" / "sentences", type=Path)
+    parser.add_argument("--out-dir", default=REPO_ROOT / "data" / "books", type=Path)
     parser.add_argument("--langs", default="", help="Comma-separated languages (default: all present)")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -177,8 +178,8 @@ def main() -> int:
     interp.allocate_tensors()
     ids_idx, attn_idx, pool_idx, tok_idx, pair_idx = resolve_tensors(interp)
 
-    all_dir = REPO_ROOT / "data" / "books" / "all_candidates"
-    sample_dir = REPO_ROOT / "data" / "books" / "judge_sample"
+    all_dir = args.out_dir / "all_candidates"
+    sample_dir = args.out_dir / "judge_sample"
     all_dir.mkdir(parents=True, exist_ok=True)
     sample_dir.mkdir(parents=True, exist_ok=True)
 
@@ -311,7 +312,7 @@ def main() -> int:
             f"{len(candidates)} | {len(sample)} |"
         )
 
-    out_summary = REPO_ROOT / "data" / "books" / "yield_summary.json"
+    out_summary = args.out_dir / "yield_summary.json"
     out_summary.write_text(json.dumps(summary_rows, indent=2) + "\n", encoding="utf-8")
     return 0
 

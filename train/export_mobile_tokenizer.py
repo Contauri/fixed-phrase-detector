@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import gzip
 import json
 import re
@@ -147,8 +148,25 @@ def sigmoid(x: np.ndarray) -> np.ndarray:
 
 
 def main() -> None:
-    SHIP_DIR.mkdir(parents=True, exist_ok=True)
-    raw_tok = json.loads(TOK_JSON_PATH.read_text(encoding="utf-8"))
+    parser = argparse.ArgumentParser(description="Export mobile BPE tokenizer and parity fixture")
+    parser.add_argument("--artifacts-dir", type=Path, default=MWE_ROOT)
+    parser.add_argument("--ship-dir", type=Path, default=None)
+    args = parser.parse_args()
+
+    artifacts_dir = args.artifacts_dir.resolve()
+    eval_dir = artifacts_dir / "data" / "eval"
+    tok_dir = artifacts_dir / "checkpoints" / "v3" / "tokenizer"
+    tok_json_path = tok_dir / "tokenizer.json"
+    ship_dir = args.ship_dir.resolve() if args.ship_dir else (artifacts_dir / "checkpoints" / "ship")
+    tflite_path = ship_dir / "mwe_student_int8.tflite"
+    thresh_path = ship_dir / "thresholds.json"
+    vocab_out = ship_dir / "mwe_bpe_vocab.txt"
+    merges_out = ship_dir / "mwe_bpe_merges.txt"
+    bin_out = ship_dir / "mwe_bpe.bin"
+    fixture_out = ship_dir / "parity_fixture.json"
+
+    ship_dir.mkdir(parents=True, exist_ok=True)
+    raw_tok = json.loads(tok_json_path.read_text(encoding="utf-8"))
     vocab: dict[str, int] = dict(raw_tok["model"]["vocab"])
     merges: list[tuple[str, str]] = [
         (pair[0], pair[1]) if isinstance(pair, list) else tuple(pair.split(" ", 1))
@@ -163,7 +181,7 @@ def main() -> None:
     assert not missing_bytes, f"Missing byte fallback tokens: {missing_bytes[:5]}"
 
     ref_bpe = StandaloneGemmaBpe(vocab, merges)
-    hf_tok = AutoTokenizer.from_pretrained(str(TOK_DIR))
+    hf_tok = AutoTokenizer.from_pretrained(str(tok_dir))
 
     # 1. Verify 100.0% parity across 240 real sentences (20 per language from eval val splits).
     total = 0
@@ -171,7 +189,7 @@ def main() -> None:
     mismatches = []
     eval_by_lang: dict[str, list[dict]] = {}
     for lang in APP_LANGUAGES:
-        ep = EVAL_DIR / f"{lang}.json"
+        ep = eval_dir / f"{lang}.json"
         data = json.loads(ep.read_text(encoding="utf-8"))
         sents = data.get("val", [])[:20]
         eval_by_lang[lang] = data.get("val", [])
@@ -208,22 +226,22 @@ def main() -> None:
     id_to_tok = [""] * (max(vocab.values()) + 1)
     for tok_str, tid in vocab.items():
         id_to_tok[tid] = tok_str
-    VOCAB_OUT.write_text("\n".join(json.dumps(t, ensure_ascii=False) for t in id_to_tok) + "\n", encoding="utf-8")
-    MERGES_OUT.write_text(
+    vocab_out.write_text("\n".join(json.dumps(t, ensure_ascii=False) for t in id_to_tok) + "\n", encoding="utf-8")
+    merges_out.write_text(
         "\n".join(f"{json.dumps(a, ensure_ascii=False)}\t{json.dumps(b, ensure_ascii=False)}" for a, b in merges) + "\n",
         encoding="utf-8",
     )
 
-    v_raw = VOCAB_OUT.stat().st_size
-    m_raw = MERGES_OUT.stat().st_size
-    v_gz = len(gzip.compress(VOCAB_OUT.read_bytes(), compresslevel=6))
-    m_gz = len(gzip.compress(MERGES_OUT.read_bytes(), compresslevel=6))
+    v_raw = vocab_out.stat().st_size
+    m_raw = merges_out.stat().st_size
+    v_gz = len(gzip.compress(vocab_out.read_bytes(), compresslevel=6))
+    m_gz = len(gzip.compress(merges_out.read_bytes(), compresslevel=6))
     print(
-        f"Saved vocab:  {VOCAB_OUT} ({v_raw/1e6:.2f} MB raw, {v_gz/1e6:.2f} MB gzip)",
+        f"Saved vocab:  {vocab_out} ({v_raw/1e6:.2f} MB raw, {v_gz/1e6:.2f} MB gzip)",
         flush=True,
     )
     print(
-        f"Saved merges: {MERGES_OUT} ({m_raw/1e6:.2f} MB raw, {m_gz/1e6:.2f} MB gzip)",
+        f"Saved merges: {merges_out} ({m_raw/1e6:.2f} MB raw, {m_gz/1e6:.2f} MB gzip)",
         flush=True,
     )
     print(f"Total tokenizer: {(v_raw + m_raw)/1e6:.2f} MB raw, {(v_gz + m_gz)/1e6:.2f} MB gzip", flush=True)
@@ -247,7 +265,7 @@ def main() -> None:
         merge_triples.append((left_id, right_id, merged_id))
     assert skipped_merges == 0, f"Expected all merges in vocab, skipped {skipped_merges}"
 
-    with BIN_OUT.open("wb") as fh:
+    with bin_out.open("wb") as fh:
         fh.write(struct.pack("<4sIIII", b"MBPE", 1, len(id_to_tok), len(merge_triples), len(pool)))
         fh.write(pool)
         fh.write(struct.pack(f"<{len(offsets)}I", *offsets))
@@ -256,14 +274,14 @@ def main() -> None:
             flat_triples.extend((l_id, r_id, m_id))
         fh.write(struct.pack(f"<{len(flat_triples)}I", *flat_triples))
 
-    bin_raw = BIN_OUT.stat().st_size
-    bin_gz = len(gzip.compress(BIN_OUT.read_bytes(), compresslevel=6))
-    print(f"Saved binary: {BIN_OUT} ({bin_raw/1e6:.2f} MB raw, {bin_gz/1e6:.2f} MB gzip)", flush=True)
+    bin_raw = bin_out.stat().st_size
+    bin_gz = len(gzip.compress(bin_out.read_bytes(), compresslevel=6))
+    print(f"Saved binary: {bin_out} ({bin_raw/1e6:.2f} MB raw, {bin_gz/1e6:.2f} MB gzip)", flush=True)
 
     # 3. Export 24-sentence parity fixture (2 per language, preferring contiguous + discontinuous hits).
-    thresh = json.loads(THRESH_PATH.read_text(encoding="utf-8"))
+    thresh = json.loads(thresh_path.read_text(encoding="utf-8"))
     app_lang_map = thresh["app_lang_map"]
-    interp = Interpreter(model_path=str(TFLITE_PATH), num_threads=4)
+    interp = Interpreter(model_path=str(tflite_path), num_threads=4)
     interp.allocate_tensors()
     in_d = interp.get_input_details()
     out_d = interp.get_output_details()
@@ -344,8 +362,8 @@ def main() -> None:
             picked.append(fallback)
         fixture_rows.extend(picked[:2])
 
-    FIXTURE_OUT.write_text(json.dumps(fixture_rows, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"Wrote {FIXTURE_OUT}: {len(fixture_rows)} rows across {len(APP_LANGUAGES)} languages", flush=True)
+    fixture_out.write_text(json.dumps(fixture_rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Wrote {fixture_out}: {len(fixture_rows)} rows across {len(APP_LANGUAGES)} languages", flush=True)
 
 
 if __name__ == "__main__":
