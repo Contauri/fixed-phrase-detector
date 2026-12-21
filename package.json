@@ -8,6 +8,6 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "test": "node --test src/harvest.test.mjs src/label-cascade.test.mjs"
+    "test": "node --test src/harvest.test.mjs src/label-cascade.test.mjs tool/validate-repo.test.mjs"
   }
 }
