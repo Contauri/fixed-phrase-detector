@@ -1,0 +1,13 @@
+{
+  "name": "@contauri/fixed-phrase-detector",
+  "version": "1.0.0",
+  "description": "12-language on-device fixed-phrase (MWE) detection training pipeline, LiteRT export, and evaluation reports",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test src/harvest.test.mjs src/label-cascade.test.mjs"
+  }
+}

@@ -1,0 +1,11 @@
+data/
+cache/
+checkpoints/
+.venv*
+__pycache__/
+*.pyc
+*.tflite
+*.bz2
+*.gz
+*.pt
+*.bin
