@@ -1,0 +1,24 @@
+{
+  "schema_version": 4,
+  "model_version": "v3",
+  "seq_len": 64,
+  "max_words": 48,
+  "max_cands": 16,
+  "struct_feat_dim": 15,
+  "early_exit_tau": 2.5,
+  "early_exit_ov_max": 0.25,
+  "per_lang": {
+    "en": { "s1_th": 1.5, "ov_th": 3.5, "use_ov": false },
+    "es": { "s1_th": 1.0, "ov_th": 3.5, "use_ov": false },
+    "ca": { "s1_th": 2.0, "ov_th": 3.5, "use_ov": false },
+    "fr": { "s1_th": 1.5, "ov_th": 3.5, "use_ov": false },
+    "de": { "s1_th": 1.0, "ov_th": 3.5, "use_ov": false },
+    "it": { "s1_th": 1.5, "ov_th": 3.0, "use_ov": true },
+    "pt": { "s1_th": 2.5, "ov_th": 3.5, "use_ov": false },
+    "nl": { "s1_th": 1.0, "ov_th": 3.0, "use_ov": true },
+    "pl": { "s1_th": 1.0, "ov_th": 3.0, "use_ov": true },
+    "sv": { "s1_th": 1.5, "ov_th": 3.0, "use_ov": true },
+    "ru": { "s1_th": 1.0, "ov_th": 3.0, "use_ov": true },
+    "uk": { "s1_th": 1.0, "ov_th": 2.5, "use_ov": true }
+  }
+}

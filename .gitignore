@@ -1,0 +1,15 @@
+# Stage 1 outputs and local caches
+__pycache__/
+*.pyc
+.venv/
+.venv-export/
+dist/
+out/
+*.tar.gz
+*.tflite
+*.pt
+*.bin
+SHA256SUMS.txt
+metrics.json
+parity_fixture.json
+.DS_Store

@@ -1,0 +1,67 @@
+name: Verify release pack
+
+on:
+  release:
+    types:
+      - published
+      - edited
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to verify (defaults to latest release)
+        required: false
+        type: string
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verify checksums, MWE1/MBPE binaries, and split LiteRT parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install LiteRT verifier dependencies
+        run: python3 -m pip install --upgrade pip && python3 -m pip install ai-edge-litert numpy
+
+      - name: Download, verify checksums, and run strict parity check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          tag="${INPUT_TAG:-$EVENT_TAG}"
+          if [[ -z "$tag" ]]; then
+            tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName')"
+          fi
+          asset="contauri-mwe-model-${tag}.tar.gz"
+          work="$RUNNER_TEMP/verify-pack"
+          assets="$work/assets"
+          rm -rf "$work"
+          mkdir -p "$assets"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$asset" \
+            --pattern "parity_fixture.json" \
+            --pattern "SHA256SUMS.txt" \
+            --dir "$work"
+          (cd "$work" && sha256sum -c SHA256SUMS.txt)
+          tar -xzf "$work/$asset" -C "$assets"
+          python3 tool/verify-release-pack.py \
+            --assets-dir "$assets" \
+            --fixture "$work/parity_fixture.json" \
+            --archive "$work/$asset" \
+            --strict-parity \
+            --max-mismatches 0
