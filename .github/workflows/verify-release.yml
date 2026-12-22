@@ -55,6 +55,7 @@ jobs:
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
             --pattern "$asset" \
             --pattern "parity_fixture.json" \
+            --pattern "metrics.json" \
             --pattern "SHA256SUMS.txt" \
             --dir "$work"
           (cd "$work" && sha256sum -c SHA256SUMS.txt)
