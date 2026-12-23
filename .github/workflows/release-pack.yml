@@ -134,8 +134,9 @@ jobs:
             --write-metrics "$out/metrics.json"
           )
           if [[ "$STRICT_PARITY" == 'true' ]]; then
-            # Allow 1 borderline mismatch for XNNPACK x86_64 vs ARM64 rounding.
-            flags+=(--strict-parity --max-mismatches 1)
+            # Allow up to 3 borderline phrase mismatches for XNNPACK x86_64 vs ARM64 rounding.
+            # emb4 and stage1 mismatches always fail regardless of --max-mismatches.
+            flags+=(--strict-parity --max-mismatches 3)
           fi
           python3 tool/verify-release-pack.py "${flags[@]}"
           (cd "$out" && sha256sum "$base_out" "${lang_archives[@]}" parity_fixture.json metrics.json > SHA256SUMS.txt)

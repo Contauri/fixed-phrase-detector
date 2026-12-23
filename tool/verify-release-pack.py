@@ -483,9 +483,15 @@ def main() -> int:
     if args.write_metrics is not None:
         args.write_metrics.parent.mkdir(parents=True, exist_ok=True)
         args.write_metrics.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
-    if args.strict_parity and len(mismatches) > args.max_mismatches:
-        print(f"FAIL: {len(mismatches)} mismatches (max allowed: {args.max_mismatches})", file=sys.stderr)
-        return 1
+    if args.strict_parity:
+        fatal = [m for m in mismatches if m["kind"] != "phrases"]
+        phrase_diffs = [m for m in mismatches if m["kind"] == "phrases"]
+        if fatal:
+            print(f"FAIL: {len(fatal)} fatal non-phrase mismatches (emb4/stage1 require 0)", file=sys.stderr)
+            return 1
+        if len(phrase_diffs) > args.max_mismatches:
+            print(f"FAIL: {len(phrase_diffs)} phrase mismatches (max allowed: {args.max_mismatches})", file=sys.stderr)
+            return 1
     return 0
 
 

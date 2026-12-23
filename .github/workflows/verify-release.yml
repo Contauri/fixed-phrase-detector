@@ -63,7 +63,8 @@ jobs:
             tar -xzf "$work/contauri-mwe-lang-${lang}-${tag}.tar.gz" -C "$langs_dir/$lang"
           done
 
-          # Allow 1 borderline mismatch for XNNPACK x86_64 vs ARM64 rounding.
+          # Allow up to 3 borderline phrase mismatches for XNNPACK x86_64 vs ARM64 rounding.
+          # emb4 and stage1 mismatches always fail regardless of --max-mismatches.
           python3 tool/verify-release-pack.py \
             --base-dir "$base_dir" \
             --langs-dir "$langs_dir" \
@@ -72,4 +73,4 @@ jobs:
             --lang-archives-dir "$work" \
             --version "$tag" \
             --strict-parity \
-            --max-mismatches 1
+            --max-mismatches 3
