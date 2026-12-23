@@ -28,6 +28,9 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install test dependencies
+        run: python3 -m pip install numpy==2.5.5
+
       - name: Run Python unit tests
         run: python3 -m unittest discover -s tests -v
 

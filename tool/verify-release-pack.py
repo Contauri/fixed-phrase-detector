@@ -532,13 +532,14 @@ def main() -> int:
                         continue
                     mean_tok = float(np.mean([tok_use[0, w, 0] for w in wis]))
                     ov_m = mean_tok - float(cfg["ov_th"])
-                    tok_near = min(abs(float(tok_use[0, w, 0])) for w in wis)
+                    nbrs = [w for w in range(max(0, min(wis) - 1), min(len(kept), max(wis) + 2))]
+                    tok_near = min(abs(float(tok_use[0, w, 0])) for w in nbrs)
                     pair_near = min(
-                        (abs(float(pair_use[0, a, b])) for a in wis for b in wis if a != b),
+                        (abs(float(pair_use[0, a, b])) for a in wis for b in nbrs if a != b),
                         default=99.0,
                     )
                     span_margins[str(list(sp))] = round(min(abs(ov_m), tok_near, pair_near), 4)
-                    if min(abs(ov_m), tok_near, pair_near) > 0.6:
+                    if min(abs(ov_m), tok_near, pair_near) > args.borderline_margin:
                         all_spans_borderline = False
                 else:
                     all_spans_borderline = False
