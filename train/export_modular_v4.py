@@ -624,18 +624,23 @@ def main() -> int:
                 "words": words, "token_ids": ti, "is_punct": isp,
                 "input_ids": input_ids, "attention_mask": attn, "word_spans": spans,
             }
-            tens, vh = verify_mod.encode_tensors(row_tmp, s1_hits)
+            tens, vh, fp_hits = verify_mod.encode_tensors(row_tmp, s1_hits)
             _h4, _t4, _p4, _c4, t12, p12, c12, _, _ = run_modular_sentence(
                 lo, hi, lo_in, lo_out, hi_in, hi_out, emb_readers[lang], core_emb_reader, tens
             )
             pool = []
             s1_keys = set()
+            for h in fp_hits:
+                if str(h.get("canonical", "")).lower() in bl_set:
+                    continue
+                s1_keys.add(tuple(sorted(h["token_ids"])))
+                pool.append({"token_ids": h["token_ids"], "score": 100.0})
             for i, h in enumerate(vh):
                 if h["is_blocked"] or str(h.get("canonical", "")).lower() in bl_set:
                     continue
                 s1_keys.add(tuple(sorted(h["token_ids"])))
-                sc = 100.0 if h["is_fast_path"] else float(c12[0, i])
-                if h["is_fast_path"] or sc >= float(cfg["s1_th"]):
+                sc = float(c12[0, i])
+                if sc >= float(cfg["s1_th"]):
                     pool.append({"token_ids": h["token_ids"], "score": sc})
             if cfg["use_ov"]:
                 n = len(kept)

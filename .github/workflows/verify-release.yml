@@ -63,9 +63,8 @@ jobs:
             tar -xzf "$work/contauri-mwe-lang-${lang}-${tag}.tar.gz" -C "$langs_dir/$lang"
           done
 
-          # Allow up to 4 borderline phrase mismatches across 44 rows for XNNPACK x86_64 vs ARM64 rounding.
-          # In v6 the 8 added stress rows include fr "tout le monde" at +0.0086 above s1_th=1.5 alongside 3 prior flips.
-          # emb4 and stage1 mismatches always fail regardless of --max-mismatches.
+          # Allow up to 4 verified borderline phrase mismatches across 44 rows for XNNPACK x86_64 vs ARM64 rounding.
+          # emb4, stage1, and any non-borderline phrase mismatch always fail regardless of --max-mismatches.
           python3 tool/verify-release-pack.py \
             --base-dir "$base_dir" \
             --langs-dir "$langs_dir" \

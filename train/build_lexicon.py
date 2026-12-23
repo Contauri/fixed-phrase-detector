@@ -83,8 +83,7 @@ PRUNED_DIR = Path(".")
 ALL_12 = ("en", "es", "ca", "fr", "de", "it", "pt", "nl", "pl", "sv", "ru", "uk")
 NATIVE_DUMP_LANGS = {"de", "es", "fr", "it", "pt", "nl", "pl", "ru"}
 
-SURFACE_RE = re.compile(r"[^\W\d_]+(?:[·'\u2019-][^\W\d_]+)*|\d+(?:[.,:/-]\d+)*|[^\s\w]", re.UNICODE)
-WORD_CHAR_RE = re.compile(r"[\w]", re.UNICODE)
+from stage1_matcher import SURFACE_RE, WORD_CHAR_RE
 HAS_DIGIT_RE = re.compile(r"\d")
 FORM_PREFIX_RE = re.compile(r"^[a-zA-Z ]+:\s*")
 

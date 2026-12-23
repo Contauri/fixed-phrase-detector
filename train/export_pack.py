@@ -25,14 +25,17 @@ verify_mod = __import__("verify-release-pack")
 ALL_12 = verify_mod.ALL_12
 
 
+EMB_PROBE_DIMS = [0, 1, 2, 3, 32, 33, 192, 193, 376, 377, 382, 383]
+
+
 def _build_stress_rows(tok: StandaloneMbpeTokenizer) -> list[dict]:
     """Deterministic 8-row stress suite covering >48 words, >62 BPE subwords, >16 hits, and NFD Unicode."""
     specs = [
         # 2 long sentences (>48 words)
         ("en", "In fact by the way on the other hand at the same time as soon as possible she turned the bright light off in the quiet room while he looked forward to going back home after a long day at work in the middle of winter and they gave up trying to make up for it before night."),
         ("fr", "En fait de temps en temps au fur et à mesure tout à fait par hasard il a pris part au grand débat sur le projet de loi dans la salle principale du vieux bâtiment où tout le monde parlait en même temps sans jamais vraiment se rendre compte de son erreur grave."),
-        # 2 BPE-heavy sentences (>62 subwords within <=48 words)
-        ("de", "Selbstverständlichkeitsüberlegungen, Verantwortungsbewusstseinsentwicklungen, Arbeitsunfähigkeitsbescheinigungen, Telekommunikationsüberwachungsverordnung, Rindfleischetikettierungsüberwachungsaufgabenübertragungsgesetz, Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunterbeamtengesellschaft, und plötzlich ruft er seine Mutter morgen an."),
+        # 2 BPE-heavy sentences (>62 subwords within <=48 words, with an early idiom so Stage 1 fires)
+        ("de", "Es geht mir auf die Nerven, weil Selbstverständlichkeitsüberlegungen, Verantwortungsbewusstseinsentwicklungen, Arbeitsunfähigkeitsbescheinigungen, Telekommunikationsüberwachungsverordnung, Rindfleischetikettierungsüberwachungsaufgabenübertragungsgesetz, und plötzlich ruft er seine Mutter an."),
         ("ru", "Тем не менее, достопримечательности, сверхъестественные, взаимопонимания, железнодорожного, электростанциями, предпринимательства, сельскохозяйственного, высококвалифицированных, многофункциональных, противоречивых, самоопределения, переосмысления, она приняла участие в споре."),
         # 2 high-candidate sentences (>16 Stage 1 hits)
         ("en", "In fact, by the way, at least, at last, at first, on the other hand, in the end, in order to, as well as, as soon as, for example, for instance, of course, at all, in general, right now, all right, once more, point of view, turn off."),
@@ -83,7 +86,7 @@ def add_regular_file(tf: tarfile.TarFile, src: Path, arcname: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v6")
+    parser.add_argument("--version", default="v7")
     parser.add_argument("--modular-dir", required=True, type=Path)
     parser.add_argument("--source-fixture", required=True, type=Path)
     parser.add_argument("--thresholds", type=Path, default=REPO_ROOT / "config" / "thresholds.json")
@@ -156,10 +159,11 @@ def main() -> int:
             for tid, w, p in zip(row["token_ids"], row["words"], row["is_punct"])
         ][: verify_mod.MAX_WORDS]
         s1_hits = [h for h in matchers[lang].match_tokens(toks) if len(h["token_ids"]) >= 2]
-        tens, vh = verify_mod.encode_tensors(row, s1_hits)
-        has_active = any(not h["is_blocked"] for h in vh)
-        if not has_active and not cfg["use_ov"]:
-            phrases: list[list[int]] = []
+        tens, vh, fp_hits = verify_mod.encode_tensors(row, s1_hits)
+        kept = [int(x) for x in row["kept_token_ids"]]
+        if not vh and not cfg["use_ov"]:
+            pool = [{"token_ids": h["token_ids"], "score": 100.0} for h in fp_hits]
+            phrases = sorted(sorted(c["token_ids"]) for c in verify_mod.dedup_by_score(pool))
         else:
             embeds = emb_reader.embed_sequence_with_fallback_np(tens[0][0].tolist(), core_emb)
             for idx, arr in zip(lo_in, [embeds] + tens[1:]):
@@ -172,7 +176,8 @@ def main() -> int:
             s1_w = set()
             for h in vh:
                 s1_w.update(h["_wis"])
-            kept = [int(x) for x in row["kept_token_ids"]]
+            for h in fp_hits:
+                s1_w.update(h["_wis"])
             non_s1 = [float(verify_mod.sigmoid(t4[0, wi, 0])) for wi in range(len(kept)) if wi not in s1_w]
             do_exit = all(abs(float(c4[0, i])) >= tau for i in range(len(vh))) and (
                 (not cfg["use_ov"]) or ((max(non_s1) if non_s1 else 0.0) < ov_max)
@@ -186,14 +191,12 @@ def main() -> int:
                 tok_use = np.asarray(hi.get_tensor(hi_out["tok"]))
                 pair_use = np.asarray(hi.get_tensor(hi_out["pair"]))
                 cand_use = np.asarray(hi.get_tensor(hi_out["cand"]))
-            pool = []
-            s1_keys = set()
+            pool = [{"token_ids": h["token_ids"], "score": 100.0} for h in fp_hits]
+            s1_keys = {tuple(h["token_ids"]) for h in fp_hits}
             for i, h in enumerate(vh):
-                if h["is_blocked"]:
-                    continue
                 s1_keys.add(tuple(h["token_ids"]))
-                sc = 100.0 if h["is_fast_path"] else float(cand_use[0, i])
-                if h["is_fast_path"] or sc >= float(cfg["s1_th"]):
+                sc = float(cand_use[0, i])
+                if sc >= float(cfg["s1_th"]):
                     pool.append({"token_ids": h["token_ids"], "score": sc})
             if cfg["use_ov"]:
                 n = len(kept)
@@ -208,7 +211,7 @@ def main() -> int:
                         pool.append({"token_ids": sp, "score": sc})
             phrases = sorted(sorted(c["token_ids"]) for c in verify_mod.dedup_by_score(pool))
 
-        # Probe up to 2 core tokens, 2 delta tokens, and OOV (999999) for cross-runtime parity.
+        # Probe up to 2 core tokens, 2 delta tokens, and OOV (999999) across blocks 0, 1, 6, 11.
         core_probes = []
         delta_probes = []
         for tid in row["input_ids"]:
@@ -221,10 +224,10 @@ def main() -> int:
             elif itid not in core_probes and len(core_probes) < 2:
                 core_probes.append(itid)
         probe_ids = core_probes + delta_probes + [999999]
-        probe_vals = [
-            [round(v, 7) for v in emb_reader.dequantize_token_with_fallback_list(pid, core_emb)[:8]]
-            for pid in probe_ids
-        ]
+        probe_vals = []
+        for pid in probe_ids:
+            full_vec = emb_reader.dequantize_token_with_fallback_list(pid, core_emb)
+            probe_vals.append([round(full_vec[d], 7) for d in EMB_PROBE_DIMS])
 
         fixture_rows.append(
             {
@@ -232,6 +235,7 @@ def main() -> int:
                 "stage1_spans": sorted(sorted(h["token_ids"]) for h in s1_hits),
                 "phrases": phrases,
                 "emb_probe_token_ids": probe_ids,
+                "emb_probe_dims": EMB_PROBE_DIMS,
                 "emb_probe_values": probe_vals,
             }
         )

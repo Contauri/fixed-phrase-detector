@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 import struct
+import unicodedata
 from pathlib import Path
 
 SEQ_LEN = 64
@@ -134,7 +135,7 @@ class StandaloneMbpeTokenizer:
         for word, tid in zip(words[:MAX_WORDS], token_ids[:MAX_WORDS]):
             if len(input_ids) >= limit:
                 break
-            norm = word.replace(" ", "▁")
+            norm = unicodedata.normalize("NFC", word).replace(" ", "▁")
             pref = norm if norm.startswith("▁") else ("▁" + norm)
             sub_ids: list[int] = []
             for p in re.findall(r"▁[^▁]*|[^▁]+", pref):

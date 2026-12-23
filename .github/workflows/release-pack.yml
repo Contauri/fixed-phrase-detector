@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: New release tag to publish (for example v5)
+        description: New release tag to publish (for example v7)
         required: true
         type: string
       source_tag:
         description: Existing modular release tag providing base models, emb_core, MBPE v3, delta EMB4 tables, MWE1 slices, and parity_fixture.json
         required: true
-        default: v6
+        default: v7
         type: string
       strict_parity:
         description: Fail if parity_fixture.json spans change under config/thresholds.json
@@ -141,9 +141,8 @@ jobs:
             --write-metrics "$out/metrics.json"
           )
           if [[ "$STRICT_PARITY" == 'true' ]]; then
-            # Allow up to 4 borderline phrase mismatches across 44 rows for XNNPACK x86_64 vs ARM64 rounding.
-            # In v6 the 8 added stress rows include fr "tout le monde" at +0.0086 above s1_th=1.5 alongside 3 prior flips.
-            # emb4 and stage1 mismatches always fail regardless of --max-mismatches.
+            # Allow up to 4 verified borderline phrase mismatches across 44 rows for XNNPACK x86_64 vs ARM64 rounding.
+            # emb4, stage1, and any non-borderline phrase mismatch always fail regardless of --max-mismatches.
             flags+=(--strict-parity --max-mismatches 4)
           fi
           python3 tool/verify-release-pack.py "${flags[@]}"

@@ -44,21 +44,12 @@ def _align4(offset: int) -> int:
 
 
 def _is_single_codepoint_utf8(b: bytes) -> bool:
-    ln = len(b)
-    if ln < 1 or ln > 4:
+    if not (1 <= len(b) <= 4):
         return False
-    lead = b[0]
-    if (lead & 0x80) == 0:
-        expected = 1
-    elif (lead & 0xE0) == 0xC0:
-        expected = 2
-    elif (lead & 0xF0) == 0xE0:
-        expected = 3
-    elif (lead & 0xF8) == 0xF0:
-        expected = 4
-    else:
+    try:
+        return len(b.decode("utf-8")) == 1
+    except UnicodeDecodeError:
         return False
-    return expected == ln
 
 
 def _is_byte_token(b: bytes) -> bool:
@@ -227,13 +218,25 @@ def verify_mbpe_v3_bytes(raw: bytes) -> dict[str, int]:
     prev_off = struct.unpack_from("<I", raw, offsets_off)[0]
     if prev_off > pool_bytes:
         raise ValueError(f"Invalid MBPE v3 initial offset: {prev_off}")
+    seen_ids: set[int] = set()
     for i in range(entry_count):
         tid = struct.unpack_from("<I", raw, entries_off + i * 4)[0]
         if tid >= vocab_count:
             raise ValueError(f"Invalid MBPE v3 entry token id at {i}: {tid} >= {vocab_count}")
+        if tid in seen_ids:
+            raise ValueError(f"Duplicate MBPE v3 entry token id at {i}: {tid}")
+        seen_ids.add(tid)
         nxt_off = struct.unpack_from("<I", raw, offsets_off + (i + 1) * 4)[0]
         if nxt_off < prev_off or nxt_off > pool_bytes:
             raise ValueError(f"Invalid MBPE v3 offset at {i}: {prev_off}..{nxt_off}")
+        tok_len = nxt_off - prev_off
+        if not (1 <= tok_len <= 6):
+            raise ValueError(f"Invalid MBPE v3 entry length at {i}: {tok_len} (expected 1..6)")
+        tok_bytes = raw[MBPE_V3_HEADER_BYTES + prev_off : MBPE_V3_HEADER_BYTES + nxt_off]
+        try:
+            tok_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Invalid UTF-8 in MBPE v3 entry at {i} (tid={tid})") from exc
         prev_off = nxt_off
 
     vals_off = merges_off + merge_count * KEY_BYTES

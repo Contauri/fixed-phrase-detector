@@ -206,7 +206,7 @@ def map_outputs(interp) -> dict[str, int]:
     return out
 
 
-def encode_tensors(row: dict, s1_hits: list[dict]) -> tuple[list, list[dict]]:
+def encode_tensors(row: dict, s1_hits: list[dict]) -> tuple[list, list[dict], list[dict]]:
     import numpy as np
 
     toks = [{"id": int(tid), "form": str(w), "isPunct": bool(p)} for tid, w, p in zip(row["token_ids"], row["words"], row["is_punct"])][:MAX_WORDS]
@@ -232,11 +232,20 @@ def encode_tensors(row: dict, s1_hits: list[dict]) -> tuple[list, list[dict]]:
     tid_set = set(tids)
     raw_sets = [set(int(x) for x in h["token_ids"] if int(x) in tid_set) for h in s1_hits]
     vh = []
+    fast_path_hits = []
     for h, hs in zip(s1_hits, raw_sets):
-        if len(vh) >= MAX_CANDS:
-            break
+        # Blocked hits are suppressed and never consume a neural candidate slot.
+        if h["is_blocked"]:
+            continue
         wis = sorted({tid_to_wi[x] for x in hs if x in tid_to_wi and word_valid[0, tid_to_wi[x]] > 0})
         if len(wis) < 2:
+            continue
+        sp = sorted(hs)
+        # Fast-path hits bypass the neural verifier and never get dropped by MAX_CANDS.
+        if h["is_fast_path"]:
+            fast_path_hits.append({**h, "token_ids": sp, "_wis": wis})
+            continue
+        if len(vh) >= MAX_CANDS:
             continue
         ci = len(vh)
         inv = 1.0 / len(wis)
@@ -250,7 +259,6 @@ def encode_tensors(row: dict, s1_hits: list[dict]) -> tuple[list, list[dict]]:
             cinv = 1.0 / len(ctx_wis)
             for wi in ctx_wis:
                 cand_ctx[0, ci, wi] = cinv
-        sp = sorted(hs)
         id_, icf, gp = compute_span_geom(toks, sp)
         is_cont = any(hs < other for other in raw_sets)
         cand_struct[0, ci] = np.asarray(
@@ -261,26 +269,27 @@ def encode_tensors(row: dict, s1_hits: list[dict]) -> tuple[list, list[dict]]:
 
     ids_arr = np.asarray([row["input_ids"]], dtype=np.int32)
     attn_arr = np.asarray([row["attention_mask"]], dtype=np.int32)
-    return [ids_arr, attn_arr, wpm, word_valid, cand_mean, cand_start, cand_end, cand_ctx, cand_bin, cand_struct], vh
+    return [ids_arr, attn_arr, wpm, word_valid, cand_mean, cand_start, cand_end, cand_ctx, cand_bin, cand_struct], vh, fast_path_hits
 
 
 def main() -> int:
     import numpy as np
     from ai_edge_litert.interpreter import Interpreter
 
-    parser = argparse.ArgumentParser(description="Verify modular UnifiedMweV4 v5+ LiteRT + core/delta EMB4 + MBPE v2 + MWE1 packs")
+    parser = argparse.ArgumentParser(description="Verify modular UnifiedMweV4 v6+ LiteRT + core/delta EMB4 + MBPE v3 + MWE1 packs")
     parser.add_argument("--base-dir", required=True, type=Path)
     parser.add_argument("--langs-dir", required=True, type=Path)
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--base-archive", type=Path)
     parser.add_argument("--lang-archives-dir", type=Path)
-    parser.add_argument("--version", default="v6")
+    parser.add_argument("--version", default="v7")
     parser.add_argument("--max-base-mb", type=float, default=28.0)
     parser.add_argument("--max-lang-mb", type=float, default=5.5)
     parser.add_argument("--check-thresholds", type=Path)
     parser.add_argument("--eval-report", type=Path)
     parser.add_argument("--strict-parity", action="store_true")
     parser.add_argument("--max-mismatches", type=int, default=0)
+    parser.add_argument("--borderline-margin", type=float, default=0.35)
     parser.add_argument("--write-metrics", type=Path)
     args = parser.parse_args()
 
@@ -411,10 +420,12 @@ def main() -> int:
 
         probe_ids = row.get("emb_probe_token_ids", [])
         probe_vals = row.get("emb_probe_values", [])
+        probe_dims = [int(d) for d in row.get("emb_probe_dims", [])]
         row_emb_ok = len(probe_ids) == len(probe_vals)
         for tid, exp_head in zip(probe_ids, probe_vals):
-            got = emb_reader.dequantize_token_with_fallback_list(int(tid), core_emb)[: len(exp_head)]
-            if max((abs(g - float(e)) for g, e in zip(got, exp_head)), default=0.0) > 1e-5:
+            full_vec = emb_reader.dequantize_token_with_fallback_list(int(tid), core_emb)
+            got = [full_vec[d] for d in probe_dims] if probe_dims else full_vec[: len(exp_head)]
+            if len(got) != len(exp_head) or max((abs(g - float(e)) for g, e in zip(got, exp_head)), default=0.0) > 1e-5:
                 row_emb_ok = False
                 break
         if row_emb_ok:
@@ -431,10 +442,16 @@ def main() -> int:
         else:
             mismatches.append({"kind": "stage1", "lang": lang, "expected": exp_s1, "actual": got_s1, "text": row["text"]})
 
-        tens, vh = encode_tensors(row, s1_hits)
-        has_active = any(not h["is_blocked"] for h in vh)
-        if not has_active and not cfg["use_ov"]:
-            got_phrases: list[list[int]] = []
+        tens, vh, fp_hits = encode_tensors(row, s1_hits)
+        l4_exit_borderline = False
+        cand_logit_by_span: dict[tuple[int, ...], float] = {}
+        tok_use = None
+        pair_use = None
+        kept = [int(x) for x in row["kept_token_ids"]]
+        s1_keys: set[tuple[int, ...]] = {tuple(h["token_ids"]) for h in fp_hits}
+        if not vh and not cfg["use_ov"]:
+            pool = [{"token_ids": h["token_ids"], "score": 100.0} for h in fp_hits]
+            got_phrases = sorted(sorted(c["token_ids"]) for c in dedup_by_score(pool))
             skipped_rows += 1
         else:
             neural_rows += 1
@@ -451,10 +468,15 @@ def main() -> int:
             s1_w = set()
             for h in vh:
                 s1_w.update(h["_wis"])
-            kept = [int(x) for x in row["kept_token_ids"]]
+            for h in fp_hits:
+                s1_w.update(h["_wis"])
             non_s1 = [float(sigmoid(t4[0, wi, 0])) for wi in range(len(kept)) if wi not in s1_w]
+            max_non_s1 = max(non_s1) if non_s1 else 0.0
             do_exit = all(abs(float(c4[0, i])) >= tau for i in range(len(vh))) and (
-                (not cfg["use_ov"]) or ((max(non_s1) if non_s1 else 0.0) < ov_max)
+                (not cfg["use_ov"]) or (max_non_s1 < ov_max)
+            )
+            l4_exit_borderline = any(abs(abs(float(c4[0, i])) - tau) <= args.borderline_margin for i in range(len(vh))) or (
+                bool(cfg["use_ov"]) and bool(non_s1) and abs(max_non_s1 - ov_max) <= 0.08
             )
             if do_exit:
                 neural_exited += 1
@@ -468,14 +490,13 @@ def main() -> int:
                 cand_use = np.asarray(hi.get_tensor(hi_out["cand"]))
             neural_lats.append((time.perf_counter() - t0) * 1000.0)
 
-            pool = []
-            s1_keys = set()
+            pool = [{"token_ids": h["token_ids"], "score": 100.0} for h in fp_hits]
             for i, h in enumerate(vh):
-                if h["is_blocked"]:
-                    continue
-                s1_keys.add(tuple(h["token_ids"]))
-                sc = 100.0 if h["is_fast_path"] else float(cand_use[0, i])
-                if h["is_fast_path"] or sc >= float(cfg["s1_th"]):
+                tup = tuple(h["token_ids"])
+                s1_keys.add(tup)
+                sc = float(cand_use[0, i])
+                cand_logit_by_span[tup] = sc
+                if sc >= float(cfg["s1_th"]):
                     pool.append({"token_ids": h["token_ids"], "score": sc})
             if cfg["use_ov"]:
                 n = len(kept)
@@ -495,7 +516,44 @@ def main() -> int:
         if got_phrases == exp_phrases:
             phrase_matches += 1
         else:
-            mismatches.append({"kind": "phrases", "lang": lang, "expected": exp_phrases, "actual": got_phrases, "text": row["text"]})
+            diff_spans = {tuple(sp) for sp in got_phrases} ^ {tuple(sp) for sp in exp_phrases}
+            span_margins: dict[str, float] = {}
+            all_spans_borderline = bool(diff_spans) and tok_use is not None
+            for sp in diff_spans:
+                if sp in cand_logit_by_span:
+                    m = cand_logit_by_span[sp] - float(cfg["s1_th"])
+                    span_margins[str(list(sp))] = round(m, 4)
+                    if abs(m) > args.borderline_margin:
+                        all_spans_borderline = False
+                elif cfg["use_ov"] and sp not in s1_keys and tok_use is not None and pair_use is not None:
+                    wis = [kept.index(x) for x in sp if x in kept]
+                    if not wis:
+                        all_spans_borderline = False
+                        continue
+                    mean_tok = float(np.mean([tok_use[0, w, 0] for w in wis]))
+                    ov_m = mean_tok - float(cfg["ov_th"])
+                    tok_near = min(abs(float(tok_use[0, w, 0])) for w in wis)
+                    pair_near = min(
+                        (abs(float(pair_use[0, a, b])) for a in wis for b in wis if a != b),
+                        default=99.0,
+                    )
+                    span_margins[str(list(sp))] = round(min(abs(ov_m), tok_near, pair_near), 4)
+                    if min(abs(ov_m), tok_near, pair_near) > 0.6:
+                        all_spans_borderline = False
+                else:
+                    all_spans_borderline = False
+            is_borderline = bool(all_spans_borderline or l4_exit_borderline)
+            reason = "threshold_margin" if all_spans_borderline else ("l4_exit_borderline" if l4_exit_borderline else "non_borderline")
+            mismatches.append({
+                "kind": "phrases",
+                "lang": lang,
+                "borderline": is_borderline,
+                "reason": reason,
+                "margins": span_margins,
+                "expected": exp_phrases,
+                "actual": got_phrases,
+                "text": row["text"],
+            })
 
     ls = sorted(neural_lats)
     p50 = ls[len(ls) // 2] if ls else 0.0
@@ -530,11 +588,15 @@ def main() -> int:
     if args.strict_parity:
         fatal = [m for m in mismatches if m["kind"] != "phrases"]
         phrase_diffs = [m for m in mismatches if m["kind"] == "phrases"]
+        non_borderline = [m for m in phrase_diffs if not m.get("borderline", False)]
         if fatal:
             print(f"FAIL: {len(fatal)} fatal non-phrase mismatches (emb4/stage1 require 0)", file=sys.stderr)
             return 1
+        if non_borderline:
+            print(f"FAIL: {len(non_borderline)} non-borderline phrase mismatches (borderline margin={args.borderline_margin})", file=sys.stderr)
+            return 1
         if len(phrase_diffs) > args.max_mismatches:
-            print(f"FAIL: {len(phrase_diffs)} phrase mismatches (max allowed: {args.max_mismatches})", file=sys.stderr)
+            print(f"FAIL: {len(phrase_diffs)} borderline phrase mismatches (max allowed: {args.max_mismatches})", file=sys.stderr)
             return 1
     return 0
 

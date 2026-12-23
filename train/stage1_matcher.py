@@ -22,11 +22,34 @@ from stage1_binary import (
     unpack_ratio,
 )
 
+def _combining_mark_class() -> str:
+    """Build a compact regex character-class body for Unicode combining marks (category M*)."""
+    ranges: list[tuple[int, int]] = []
+    start: int | None = None
+    prev = -2
+    for cp in range(0x110000):
+        if unicodedata.category(chr(cp)).startswith("M"):
+            if start is None:
+                start = cp
+            elif cp != prev + 1:
+                ranges.append((start, prev))
+                start = cp
+            prev = cp
+    if start is not None:
+        ranges.append((start, prev))
+    return "".join(
+        chr(a) if a == b else f"{chr(a)}-{chr(b)}"
+        for a, b in ranges
+    )
+
+
+_COMBINING_MARKS = _combining_mark_class()
+_WORD_LETTER = rf"(?:[^\W\d_]|[{_COMBINING_MARKS}])"
 SURFACE_RE = re.compile(
-    r"[^\W\d_]+(?:[·'\u2019-][^\W\d_]+)*|\d+(?:[.,:/-]\d+)*|[^\s\w]",
+    rf"{_WORD_LETTER}+(?:[·'\u2019-]{_WORD_LETTER}+)*|\d+(?:[.,:/-]\d+)*|[^\s\w{_COMBINING_MARKS}]",
     re.UNICODE,
 )
-WORD_CHAR_RE = re.compile(r"[\w]", re.UNICODE)
+WORD_CHAR_RE = re.compile(rf"[\w{_COMBINING_MARKS}]", re.UNICODE)
 CLAUSE_BREAK_CHARS = set(",;:.!?()—–\"«»“”„‟")
 
 POSS_TOKENS = {"my", "your", "his", "her", "its", "our", "their", "thy"}
@@ -87,7 +110,7 @@ SEPARABLE_REFL_LANGS = {"de", "nl"}
 
 
 def norm_word(text: str) -> str:
-    d = unicodedata.normalize("NFD", text)
+    d = unicodedata.normalize("NFD", text.replace("İ", "i"))
     s = "".join(ch for ch in d if ch != "\u0301")
     return unicodedata.normalize("NFC", s).lower()
 

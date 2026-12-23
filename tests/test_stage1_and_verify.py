@@ -15,9 +15,10 @@ sys.path.insert(0, str(REPO_ROOT / "train"))
 sys.path.insert(0, str(REPO_ROOT / "tool"))
 
 from emb4_binary import Emb4Reader, compile_emb4_bytes, verify_emb4_bytes  # noqa: E402
+from mbpe_tokenizer import StandaloneMbpeTokenizer  # noqa: E402
 from mbpe_v3 import compile_mbpe_v3_bytes, verify_mbpe_v3_bytes  # noqa: E402
 from stage1_binary import Mwe1Reader, compile_language_slice, verify_mwe1_bytes, write_mwe1_bundle  # noqa: E402
-from stage1_matcher import BinaryStage1Matcher, FLEX_REVERSIBLE_LANGS, tokenize_surface  # noqa: E402
+from stage1_matcher import BinaryStage1Matcher, FLEX_REVERSIBLE_LANGS, norm_word, tokenize_surface  # noqa: E402
 
 verify_mod = __import__("verify-release-pack")
 
@@ -192,6 +193,74 @@ class TestStage1Emb4MbpeAndConfig(unittest.TestCase):
             [0.05, 0.05, 0.9, 0.0],
         ]
         self.assertEqual(verify_mod.decode_fixed_phrases(tok_probs, pair_probs, [1, 2, 3, 4], 0.5, 0.5), [[1, 2], [3, 4]])
+
+    def test_nfd_surface_tokenization_and_turkish_norm_word(self) -> None:
+        import unicodedata
+
+        pl_nfd = "W kaz\u0307dym razie moz\u0307e juz\u0307 przyszedl, zdaje sie\u0328, z\u0307e ma racje\u0328."
+        pl_nfc = unicodedata.normalize("NFC", pl_nfd)
+        self.assertEqual(len(tokenize_surface(pl_nfd)), len(tokenize_surface(pl_nfc)))
+        self.assertTrue(all(not t["isPunct"] for t in tokenize_surface("Despue\u0301s")))
+        self.assertEqual(norm_word("İstanbul"), "istanbul")
+
+    def test_mbpe_tokenizer_nfc_normalizes_words(self) -> None:
+        import unicodedata
+
+        # Build minimal MBPE v3 containing single codepoints for NFC "é" and combining acute.
+        vocab = [b"<pad>", b"</s>", b"<s>", b"<unk>", "▁".encode(), b"e", "\u0301".encode(), "é".encode()]
+        pool = b"".join(vocab)
+        offsets = [0]
+        for v in vocab:
+            offsets.append(offsets[-1] + len(v))
+        v1 = struct.pack("<4sIIII", b"MBPE", 1, len(vocab), 0, len(pool)) + pool + struct.pack(f"<{len(offsets)}I", *offsets)
+        v3 = compile_mbpe_v3_bytes(v1)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "mwe_bpe.bin"
+            p.write_bytes(v3)
+            tok = StandaloneMbpeTokenizer(p)
+            nfd_ids, _, _, _ = tok.encode_words(["e\u0301"], [1])
+            nfc_ids, _, _, _ = tok.encode_words([unicodedata.normalize("NFC", "e\u0301")], [1])
+            self.assertEqual(nfd_ids, nfc_ids)
+
+    def test_encode_tensors_excludes_blocked_and_preserves_fast_path_past_max_cands(self) -> None:
+        words = [f"w{i}" for i in range(40)]
+        tids = list(range(1, 41))
+        row = {
+            "words": words,
+            "token_ids": tids,
+            "is_punct": [False] * 40,
+            "input_ids": [2] + list(range(10, 50)) + [1] + [0] * 22,
+            "attention_mask": [1] * 42 + [0] * 22,
+            "word_spans": [[i + 1, i + 2] for i in range(40)],
+        }
+        s1_hits = [
+            {"token_ids": [1, 2], "tier": "functional", "idiom_ratio": 0.1, "is_basic_motion": False, "is_slot_or_refl": False, "is_blocked": True, "is_fast_path": False},
+        ]
+        for i in range(18):
+            s1_hits.append({
+                "token_ids": [i + 3, i + 4], "tier": "other_phrase", "idiom_ratio": 0.5,
+                "is_basic_motion": False, "is_slot_or_refl": False, "is_blocked": False, "is_fast_path": False,
+            })
+        s1_hits.append({
+            "token_ids": [35, 36], "tier": "idiomatic", "idiom_ratio": 0.9,
+            "is_basic_motion": False, "is_slot_or_refl": False, "is_blocked": False, "is_fast_path": True,
+        })
+        _tens, vh, fp_hits = verify_mod.encode_tensors(row, s1_hits)
+        self.assertEqual(len(vh), verify_mod.MAX_CANDS)
+        self.assertTrue(all(not h["is_blocked"] and not h["is_fast_path"] for h in vh))
+        self.assertEqual([h["token_ids"] for h in fp_hits], [[35, 36]])
+
+    def test_verify_mbpe_v3_rejects_bad_utf8_and_duplicate_entry_ids(self) -> None:
+        # Bad UTF-8 single-byte token 0xFF
+        hdr = struct.pack("<4sIIIIII", b"MBPE", 3, 4, 1, 0, 1, 40)
+        bad_utf8 = hdr + b"\xff" + b"\x00\x00\x00" + struct.pack("<III", 1, 0, 1)
+        with self.assertRaises(ValueError):
+            verify_mbpe_v3_bytes(bad_utf8)
+        # Duplicate entry token id (id 1 twice)
+        hdr2 = struct.pack("<4sIIIIII", b"MBPE", 3, 4, 2, 0, 2, 48)
+        dup_ids = hdr2 + b"ab" + b"\x00\x00" + struct.pack("<IIIII", 1, 1, 0, 1, 2)
+        with self.assertRaises(ValueError):
+            verify_mbpe_v3_bytes(dup_ids)
 
 
 if __name__ == "__main__":
