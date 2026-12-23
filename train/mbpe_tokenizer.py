@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure Python MBPE v1 / v2 tokenizer loaded directly from mwe_bpe.bin."""
+"""Pure Python MBPE v1 / v2 / v3 tokenizer loaded directly from mwe_bpe.bin."""
 
 from __future__ import annotations
 
@@ -13,41 +13,72 @@ BOS_ID = 2
 EOS_ID = 1
 PAD_ID = 0
 UNK_ID = 3
+_ID_BITS = 18
+_ID_MASK = (1 << _ID_BITS) - 1
+
+
+def _align4(offset: int) -> int:
+    return (offset + 3) & ~3
 
 
 class StandaloneMbpeTokenizer:
-    """Pure Python MBPE v1 or v2 tokenizer loaded directly from mwe_bpe.bin."""
+    """Pure Python MBPE v1, v2, or v3 tokenizer loaded directly from mwe_bpe.bin."""
 
     def __init__(self, path: Path) -> None:
         raw = path.read_bytes()
         magic = raw[:4]
         version = struct.unpack_from("<I", raw, 4)[0]
-        assert magic == b"MBPE" and version in (1, 2), f"Unsupported MBPE magic={magic!r} version={version}"
+        assert magic == b"MBPE" and version in (1, 2, 3), f"Unsupported MBPE magic={magic!r} version={version}"
         self.version = version
         self.raw = raw
+        self.merges: dict[tuple[int, int], tuple[int, int]] = {}
+        self.vocab: dict[str, int] = {}
+
         if version == 1:
             _, _, vocab_count, merge_count, pool_bytes = struct.unpack_from("<4sIIII", raw, 0)
             pool_start = 20
             offsets_start = pool_start + pool_bytes
             merges_start = offsets_start + (vocab_count + 1) * 4
-            self.merges: dict[tuple[int, int], tuple[int, int]] = {}
             for rank in range(merge_count):
                 l_id, r_id, m_id = struct.unpack_from("<III", raw, merges_start + rank * 12)
                 self.merges[(l_id, r_id)] = (rank, m_id)
-            self.merge_count = 0
-            self.merges_off = 0
-        else:
+            self._load_dense_vocab(raw, pool_start, offsets_start, vocab_count)
+        elif version == 2:
             _, _, vocab_count, merge_count, pool_bytes, merges_off = struct.unpack_from("<4sIIIII", raw, 0)
             pool_start = 24
             offsets_start = pool_start + pool_bytes
-            self.merges = {}
             for i in range(merge_count):
                 l_id, r_id, rank, m_id = struct.unpack_from("<IIII", raw, merges_off + i * 16)
                 self.merges[(l_id, r_id)] = (rank, m_id)
-            self.merge_count = merge_count
-            self.merges_off = merges_off
+            self._load_dense_vocab(raw, pool_start, offsets_start, vocab_count)
+        else:
+            _, _, _vocab_count, entry_count, merge_count, pool_bytes, merges_off = struct.unpack_from(
+                "<4sIIIIII", raw, 0
+            )
+            pool_start = 28
+            entries_off = _align4(pool_start + pool_bytes)
+            offsets_off = entries_off + entry_count * 4
+            prev = struct.unpack_from("<I", raw, offsets_off)[0]
+            for i in range(entry_count):
+                tid = struct.unpack_from("<I", raw, entries_off + i * 4)[0]
+                nxt = struct.unpack_from("<I", raw, offsets_off + (i + 1) * 4)[0]
+                s = raw[pool_start + prev : pool_start + nxt].decode("utf-8", errors="ignore")
+                self.vocab[s] = tid
+                prev = nxt
+            vals_off = merges_off + merge_count * 5
+            for i in range(merge_count):
+                k_off = merges_off + i * 5
+                v_off = vals_off + i * 5
+                key = int.from_bytes(raw[k_off : k_off + 5], "little")
+                val = int.from_bytes(raw[v_off : v_off + 5], "little")
+                self.merges[(key >> _ID_BITS, key & _ID_MASK)] = (val >> _ID_BITS, val & _ID_MASK)
 
-        self.vocab: dict[str, int] = {}
+        self.byte_ids = [self.vocab.get(f"<0x{b:02X}>", UNK_ID) for b in range(256)]
+        if self.byte_ids[0x09] == UNK_ID and "\t" in self.vocab:
+            self.byte_ids[0x09] = self.vocab["\t"]
+        self.cache: dict[str, list[int]] = {}
+
+    def _load_dense_vocab(self, raw: bytes, pool_start: int, offsets_start: int, vocab_count: int) -> None:
         prev = struct.unpack_from("<I", raw, offsets_start)[0]
         for tid in range(vocab_count):
             nxt = struct.unpack_from("<I", raw, offsets_start + (tid + 1) * 4)[0]
@@ -55,10 +86,6 @@ class StandaloneMbpeTokenizer:
                 s = raw[pool_start + prev : pool_start + nxt].decode("utf-8", errors="ignore")
                 self.vocab[s] = tid
             prev = nxt
-        self.byte_ids = [self.vocab.get(f"<0x{b:02X}>", UNK_ID) for b in range(256)]
-        if self.byte_ids[0x09] == UNK_ID and "\t" in self.vocab:
-            self.byte_ids[0x09] = self.vocab["\t"]
-        self.cache: dict[str, list[int]] = {}
 
     def _lookup_merge(self, left_id: int, right_id: int) -> tuple[int, int] | None:
         return self.merges.get((left_id, right_id))

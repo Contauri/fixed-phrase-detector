@@ -269,6 +269,21 @@ def is_de_perfect_infinitive(toks: list[str]) -> bool:
     return aux in ("haben", "sein") and p.startswith("ge") and len(p) >= 5 and (p.endswith("t") or p.endswith("en"))
 
 
+NOMINAL_LOCUTION_CATS = (
+    "locution nominale", "locutions nominales", "locución nominal",
+    "locuzione nominale", "locuzioni nominali",
+)
+
+
+def _has_idiom_cat(cats: list[str]) -> bool:
+    for c in cats:
+        if any(nom in c for nom in NOMINAL_LOCUTION_CATS):
+            continue
+        if any(k in c for k in ("idiom", "set phrase", "figurative", "redewendung", "fixed", "locution", "locución", "locuzione", "fraseolog")):
+            return True
+    return False
+
+
 def sense_flags(senses: list[dict], top_cats: list[str]) -> tuple[bool, bool, float, bool, bool, bool]:
     if not senses:
         return False, False, 0.0, False, False, False
@@ -279,7 +294,7 @@ def sense_flags(senses: list[dict], top_cats: list[str]) -> tuple[bool, bool, fl
     any_refl = False
     non_stale_count = 0
     non_stale_refl = 0
-    cat_idiom = any(any(k in c for k in ("idiom", "set phrase", "figurative", "redewendung", "fixed", "locution", "locución", "locuzione", "fraseolog")) for c in top_cats)
+    cat_idiom = _has_idiom_cat(top_cats)
     cat_noun_keep = cat_idiom or any(any(k in c for k in ("colloquial", "slang", "wortverbindung")) for c in top_cats)
     cat_refl = any("reflexiv" in c or "pronominal" in c for c in top_cats)
     for s in senses:
@@ -294,7 +309,7 @@ def sense_flags(senses: list[dict], top_cats: list[str]) -> tuple[bool, bool, fl
         if not is_st:
             all_stale = False
             non_stale_count += 1
-        if (all_tags & IDIOM_TAGS) or any(k in c for c in cats for k in ("idiom", "redewendung", "figurative", "locution", "locución", "locuzione", "fraseolog")):
+        if (all_tags & IDIOM_TAGS) or _has_idiom_cat(cats):
             idiom_senses += 1
         if (all_tags & NOUN_KEEP_TAGS) or any(k in c for c in cats for k in ("idiom", "redewendung", "colloquial", "slang")):
             has_noun_keep = True
@@ -520,9 +535,14 @@ def compile_language(lang: str, excl: set[str]) -> dict:
                 continue
             if lang == "fr" and src_name == "kaikki_native" and _is_fr_taxon_nominal(senses, top_cats, pos):
                 continue
-            is_native_idiom = (src_name == "kaikki_native" and any(k in c for c in top_cats for k in ("redewendung", "locución", "locution", "locuzione", "idiom", "fraseolog", "zwrot")))
+            is_nominal_locution = any(nom in c for c in top_cats for nom in NOMINAL_LOCUTION_CATS)
+            is_native_idiom = (
+                src_name == "kaikki_native"
+                and not is_nominal_locution
+                and (_has_idiom_cat(top_cats) or any("zwrot" in c for c in top_cats))
+            )
             if pos == "noun":
-                if not (has_noun_keep or is_native_idiom):
+                if not (has_noun_keep or is_native_idiom or (src_name == "kaikki_native" and is_nominal_locution)):
                     continue
             elif pos not in KEEP_MWE_POS and not is_native_idiom:
                 continue
@@ -572,13 +592,17 @@ def compile_language(lang: str, excl: set[str]) -> dict:
 
             if idiom_ratio > 0.0 or is_native_idiom:
                 tier = "idiomatic"
+                ratio_val = idiom_ratio if not is_native_idiom else max(idiom_ratio, 0.8)
             elif pos in FUNCTIONAL_POS:
                 tier = "functional"
+                ratio_val = idiom_ratio
             elif lang in ("en", "sv") and pos == "verb":
                 tier = "phrasal_verb"
+                ratio_val = idiom_ratio
             else:
                 tier = "other_phrase"
-            add_contiguous(m_toks, tier, src_name, idiom_ratio if not is_native_idiom else max(idiom_ratio, 0.8), " ".join(m_toks))
+                ratio_val = 0.0
+            add_contiguous(m_toks, tier, src_name, ratio_val, " ".join(m_toks))
 
             if lang == "en" and pos == "verb" and len(m_toks) == 2 and m_toks[1] in EN_PARTICLES:
                 skey = (m_toks[0], m_toks[1])

@@ -20,7 +20,7 @@ defaults:
 
 jobs:
   verify:
-    name: Verify checksums, MBPE v2, core+delta EMB4, MWE1, and LiteRT parity
+    name: Verify checksums, MBPE v3, core+delta EMB4, MWE1, and LiteRT parity
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -35,7 +35,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install LiteRT verifier dependencies
-        run: python3 -m pip install --upgrade pip && python3 -m pip install ai-edge-litert numpy
+        run: python3 -m pip install ai-edge-litert==2.5.0 numpy==2.5.5
 
       - name: Download, verify checksums, and run strict parity check
         env:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a modular v5+ release (mwe_base with emb_core + MBPE v2, 12 delta language packs, parity_fixture.json, metrics.json, SHA256SUMS.txt)."""
+"""Package a modular v6+ release (mwe_base with emb_core + MBPE v3, 12 delta language packs, 44-row parity_fixture.json, metrics.json, SHA256SUMS.txt)."""
 
 from __future__ import annotations
 
@@ -17,11 +17,49 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "train"))
 sys.path.insert(0, str(REPO_ROOT / "tool"))
 from emb4_binary import Emb4Reader  # noqa: E402
+from mbpe_tokenizer import StandaloneMbpeTokenizer  # noqa: E402
 from stage1_binary import Mwe1Reader  # noqa: E402
-from stage1_matcher import BinaryStage1Matcher  # noqa: E402
+from stage1_matcher import BinaryStage1Matcher, tokenize_surface  # noqa: E402
 
 verify_mod = __import__("verify-release-pack")
 ALL_12 = verify_mod.ALL_12
+
+
+def _build_stress_rows(tok: StandaloneMbpeTokenizer) -> list[dict]:
+    """Deterministic 8-row stress suite covering >48 words, >62 BPE subwords, >16 hits, and NFD Unicode."""
+    specs = [
+        # 2 long sentences (>48 words)
+        ("en", "In fact by the way on the other hand at the same time as soon as possible she turned the bright light off in the quiet room while he looked forward to going back home after a long day at work in the middle of winter and they gave up trying to make up for it before night."),
+        ("fr", "En fait de temps en temps au fur et à mesure tout à fait par hasard il a pris part au grand débat sur le projet de loi dans la salle principale du vieux bâtiment où tout le monde parlait en même temps sans jamais vraiment se rendre compte de son erreur grave."),
+        # 2 BPE-heavy sentences (>62 subwords within <=48 words)
+        ("de", "Selbstverständlichkeitsüberlegungen, Verantwortungsbewusstseinsentwicklungen, Arbeitsunfähigkeitsbescheinigungen, Telekommunikationsüberwachungsverordnung, Rindfleischetikettierungsüberwachungsaufgabenübertragungsgesetz, Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunterbeamtengesellschaft, und plötzlich ruft er seine Mutter morgen an."),
+        ("ru", "Тем не менее, достопримечательности, сверхъестественные, взаимопонимания, железнодорожного, электростанциями, предпринимательства, сельскохозяйственного, высококвалифицированных, многофункциональных, противоречивых, самоопределения, переосмысления, она приняла участие в споре."),
+        # 2 high-candidate sentences (>16 Stage 1 hits)
+        ("en", "In fact, by the way, at least, at last, at first, on the other hand, in the end, in order to, as well as, as soon as, for example, for instance, of course, at all, in general, right now, all right, once more, point of view, turn off."),
+        ("fr", "En fait, par contre, par hasard, au moins, au fait, en effet, en général, en tout cas, à peu près, à peine, à temps, bien sûr, de nouveau, de suite, tout à fait, tout de suite, quand même, sans doute, en outre, çà et là."),
+        # 2 NFD Unicode sentences (Polish NFD ż + Spanish/French NFD combining marks)
+        ("pl", "W kaz\u0307dym razie moz\u0307e juz\u0307 przyszedl, zdaje sie\u0328, z\u0307e ma racje\u0328."),
+        ("es", "Despue\u0301s de an\u0303os, si\u0301, por fin tuvo lugar la reunio\u0301n y tomo\u0301 cafe\u0301."),
+    ]
+    out: list[dict] = []
+    for lang, text in specs:
+        surf = tokenize_surface(text)
+        words = [str(t["form"]) for t in surf]
+        token_ids = [int(t["id"]) for t in surf]
+        is_punct = [bool(t["isPunct"]) for t in surf]
+        input_ids, attn, spans, kept = tok.encode_words(words, token_ids)
+        out.append({
+            "lang": lang,
+            "text": text,
+            "words": words,
+            "token_ids": token_ids,
+            "is_punct": is_punct,
+            "input_ids": input_ids,
+            "attention_mask": attn,
+            "word_spans": spans,
+            "kept_token_ids": kept,
+        })
+    return out
 
 
 def sha256_file(path: Path) -> str:
@@ -45,7 +83,7 @@ def add_regular_file(tf: tarfile.TarFile, src: Path, arcname: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v5")
+    parser.add_argument("--version", default="v6")
     parser.add_argument("--modular-dir", required=True, type=Path)
     parser.add_argument("--source-fixture", required=True, type=Path)
     parser.add_argument("--thresholds", type=Path, default=REPO_ROOT / "config" / "thresholds.json")
@@ -60,14 +98,14 @@ def main() -> int:
 
     lo_path = base_dir / "mwe_v4_L0_L4_noemb_int8.tflite"
     core_emb_path = base_dir / "emb_core.bin"
-    compat_id = verify_mod.compute_compat_id(lo_path, core_emb_path)
     core_emb = Emb4Reader(core_emb_path)
+    tok = StandaloneMbpeTokenizer(base_dir / "mwe_bpe.bin")
 
     master_thresh = json.loads(args.thresholds.read_text(encoding="utf-8"))
     base_cfg = {
         "schema_version": int(master_thresh["schema_version"]),
         "model_version": args.version,
-        "compat_id": compat_id,
+        "compat_id": "",
         "seq_len": int(master_thresh["seq_len"]),
         "max_words": int(master_thresh["max_words"]),
         "max_cands": int(master_thresh["max_cands"]),
@@ -77,6 +115,8 @@ def main() -> int:
         "early_exit_ov_max": float(master_thresh["early_exit_ov_max"]),
         "languages": list(ALL_12),
     }
+    compat_id = verify_mod.compute_compat_id(base_dir, base_cfg)
+    base_cfg["compat_id"] = compat_id
     (base_dir / "base_config.json").write_text(json.dumps(base_cfg, indent=2) + "\n", encoding="utf-8")
 
     emb_readers: dict[str, Emb4Reader] = {}
@@ -105,7 +145,7 @@ def main() -> int:
 
     tau = float(base_cfg["early_exit_tau"])
     ov_max = float(base_cfg["early_exit_ov_max"])
-    src_rows = json.loads(args.source_fixture.read_text(encoding="utf-8"))
+    src_rows = json.loads(args.source_fixture.read_text(encoding="utf-8")) + _build_stress_rows(tok)
     fixture_rows: list[dict] = []
     for row in src_rows:
         lang = row["lang"]

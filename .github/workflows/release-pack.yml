@@ -8,9 +8,9 @@ on:
         required: true
         type: string
       source_tag:
-        description: Existing modular release tag providing base models, emb_core, MBPE v2, delta EMB4 tables, MWE1 slices, and parity_fixture.json
+        description: Existing modular release tag providing base models, emb_core, MBPE v3, delta EMB4 tables, MWE1 slices, and parity_fixture.json
         required: true
-        default: v5
+        default: v6
         type: string
       strict_parity:
         description: Fail if parity_fixture.json spans change under config/thresholds.json
@@ -45,7 +45,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install LiteRT verifier dependencies
-        run: python3 -m pip install --upgrade pip && python3 -m pip install ai-edge-litert numpy
+        run: python3 -m pip install ai-edge-litert==2.5.0 numpy==2.5.5
 
       - name: Repack and verify modular candidate packs
         env:
@@ -70,16 +70,17 @@ jobs:
           (cd "$src" && sha256sum -c SHA256SUMS.txt)
 
           tar -xzf "$src/contauri-mwe-base-${SOURCE_TAG}.tar.gz" -C "$base_dir"
-          python3 - "$VERSION" "$base_dir/base_config.json" <<'PY'
+          python3 - "$VERSION" "$base_dir" <<'PY'
           import json, sys
           from pathlib import Path
-          version, out_path = sys.argv[1], Path(sys.argv[2])
+          sys.path.insert(0, "tool")
+          vrp = __import__("verify-release-pack")
+          version, base_dir = sys.argv[1], Path(sys.argv[2])
           master = json.loads(Path("config/thresholds.json").read_text(encoding="utf-8"))
-          prev = json.loads(out_path.read_text(encoding="utf-8"))
           cfg = {
               "schema_version": int(master["schema_version"]),
               "model_version": version,
-              "compat_id": prev["compat_id"],
+              "compat_id": "",
               "seq_len": int(master["seq_len"]),
               "max_words": int(master["max_words"]),
               "max_cands": int(master["max_cands"]),
@@ -89,7 +90,8 @@ jobs:
               "early_exit_ov_max": float(master["early_exit_ov_max"]),
               "languages": list(master["per_lang"].keys()),
           }
-          out_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+          cfg["compat_id"] = vrp.compute_compat_id(base_dir, cfg)
+          (base_dir / "base_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
           PY
           base_out="contauri-mwe-base-${VERSION}.tar.gz"
           chmod 0644 "$base_dir"/*

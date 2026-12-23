@@ -33,7 +33,7 @@ sys.path.insert(0, str(REPO_ROOT / "tool"))
 
 from emb4_binary import Emb4Reader, compile_emb4_bytes, verify_emb4_bytes  # noqa: E402
 from mbpe_tokenizer import StandaloneMbpeTokenizer  # noqa: E402
-from mbpe_v2 import compile_mbpe_v2_bytes, verify_mbpe_v2_bytes  # noqa: E402
+from mbpe_v3 import compile_mbpe_v3_bytes, read_mbpe_vocab_strings, verify_mbpe_v3_bytes  # noqa: E402
 from model_v4 import (  # noqa: E402
     MAX_CANDS,
     MAX_WORDS,
@@ -79,18 +79,7 @@ def gz_bytes(path: Path) -> int:
 
 
 def load_mbpe_vocab_strings(bpe_path: Path) -> list[str]:
-    raw = bpe_path.read_bytes()
-    magic, version, vocab_count, _merge_count, pool_bytes = struct.unpack_from("<4sIIII", raw, 0)
-    assert magic == b"MBPE" and version in (1, 2), f"Unsupported MBPE: {magic} v{version}"
-    hdr = 20 if version == 1 else 24
-    offsets_start = hdr + pool_bytes
-    out: list[str] = []
-    prev = struct.unpack_from("<I", raw, offsets_start)[0]
-    for tid in range(vocab_count):
-        nxt = struct.unpack_from("<I", raw, offsets_start + (tid + 1) * 4)[0]
-        out.append(raw[hdr + prev : hdr + nxt].decode("utf-8", errors="ignore"))
-        prev = nxt
-    return out
+    return read_mbpe_vocab_strings(bpe_path.read_bytes())
 
 
 def collect_lang_vocab_ids(
@@ -115,7 +104,7 @@ def collect_lang_vocab_ids(
     # 2) All unique tokens seen in training JSONL (no dev/gold/eval leakage).
     train_words: set[str] = set(train_words_by_lang.get(lang, set()))
 
-    # 3) All Stage 1 lexicon forms and lemma entries for this language (lowercased only, no synthetic capitalize()).
+    # 3) All Stage 1 lexicon forms and lemma entries for this language (lowercased and capitalized variants).
     lex_words: set[str] = set()
     lex = json.loads((pruned_dir / f"lexicon_{lang}.json").read_text(encoding="utf-8"))
     if isinstance(lex, dict):
@@ -348,17 +337,15 @@ def main() -> int:
 
     _, lo_int8_work = export_l0_l4_noemb(core, work_dir, force=args.force_export)
 
-    # Stage base assets (compile MBPE v2 if v1 was provided).
+    # Stage base assets (read full vocab strings from source v1/v2 before compiling slim MBPE v3).
     lo_dst = base_dir / "mwe_v4_L0_L4_noemb_int8.tflite"
     hi_dst = base_dir / "mwe_v4_L4_L12_int8.tflite"
     bpe_dst = base_dir / "mwe_bpe.bin"
     shutil.copy2(lo_int8_work, lo_dst)
     shutil.copy2(args.hi_model, hi_dst)
-    raw_bpe = args.bpe_bin.read_bytes()
-    bpe_ver = struct.unpack_from("<I", raw_bpe, 4)[0]
-    if bpe_ver == 1:
-        raw_bpe = compile_mbpe_v2_bytes(raw_bpe)
-    verify_mbpe_v2_bytes(raw_bpe)
+    mbpe_strings = load_mbpe_vocab_strings(args.bpe_bin)
+    raw_bpe = compile_mbpe_v3_bytes(args.bpe_bin.read_bytes())
+    verify_mbpe_v3_bytes(raw_bpe)
     bpe_dst.write_bytes(raw_bpe)
 
     v3_thresh = json.loads(args.v3_thresholds.read_text(encoding="utf-8"))
@@ -376,7 +363,6 @@ def main() -> int:
                 train_words_by_lang[lang].add(str(w))
 
     tok = StandaloneMbpeTokenizer(bpe_dst)
-    mbpe_strings = load_mbpe_vocab_strings(bpe_dst)
     emb_weights_np = core.emb_table.weight.detach().float().cpu().numpy()
     orig_to_pruned_np = ckpt["state_dict"]["orig_to_pruned"].cpu().numpy()
 
@@ -405,11 +391,10 @@ def main() -> int:
     core_emb_path.write_bytes(core_emb_raw)
     core_emb_reader = Emb4Reader(core_emb_raw)
 
-    compat_id = verify_mod.compute_compat_id(lo_dst, core_emb_path)
     base_cfg = {
-        "schema_version": 6,
-        "model_version": "v5",
-        "compat_id": compat_id,
+        "schema_version": 7,
+        "model_version": "v6",
+        "compat_id": "",
         "seq_len": int(v3_thresh["seq_len"]),
         "max_words": int(v3_thresh["max_words"]),
         "max_cands": int(v3_thresh["max_cands"]),
@@ -419,6 +404,8 @@ def main() -> int:
         "early_exit_ov_max": float(v3_thresh["early_exit_ov_max"]),
         "languages": list(ALL_12),
     }
+    compat_id = verify_mod.compute_compat_id(base_dir, base_cfg)
+    base_cfg["compat_id"] = compat_id
     (base_dir / "base_config.json").write_text(json.dumps(base_cfg, indent=2) + "\n", encoding="utf-8")
     core_gz_mb = gz_bytes(core_emb_path) / (1024 * 1024)
     print(f"  emb_core.bin: vocab={core_emb_info['vocabCount']} | raw={len(core_emb_raw)/(1024*1024):.2f} MB | gz={core_gz_mb:.2f} MB | compat_id={compat_id}", flush=True)
@@ -471,7 +458,7 @@ def main() -> int:
 
         lc = v3_thresh["per_lang"][lang]
         l_thresh = {
-            "schema_version": 6,
+            "schema_version": 7,
             "lang": lang,
             "compat_id": compat_id,
             "s1_th": float(lc["s1_th"]),

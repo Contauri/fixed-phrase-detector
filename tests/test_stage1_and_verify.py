@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for MWE1 v1, EMB4 v1 (core+delta), MBPE v2, Stage 1 morphosyntax, thresholds, and decoder."""
+"""Unit tests for MWE1 v1, EMB4 v1 (core+delta), MBPE v3, compat_id, Stage 1 morphosyntax, thresholds, and decoder."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ sys.path.insert(0, str(REPO_ROOT / "train"))
 sys.path.insert(0, str(REPO_ROOT / "tool"))
 
 from emb4_binary import Emb4Reader, compile_emb4_bytes, verify_emb4_bytes  # noqa: E402
-from mbpe_v2 import compile_mbpe_v2_bytes, verify_mbpe_v2_bytes  # noqa: E402
+from mbpe_v3 import compile_mbpe_v3_bytes, verify_mbpe_v3_bytes  # noqa: E402
 from stage1_binary import Mwe1Reader, compile_language_slice, verify_mwe1_bytes, write_mwe1_bundle  # noqa: E402
 from stage1_matcher import BinaryStage1Matcher, FLEX_REVERSIBLE_LANGS, tokenize_surface  # noqa: E402
 
@@ -25,7 +25,7 @@ verify_mod = __import__("verify-release-pack")
 class TestStage1Emb4MbpeAndConfig(unittest.TestCase):
     def test_thresholds_schema_covers_all_12_languages(self) -> None:
         thresh = json.loads((REPO_ROOT / "config" / "thresholds.json").read_text(encoding="utf-8"))
-        self.assertEqual(thresh["schema_version"], 6)
+        self.assertEqual(thresh["schema_version"], 7)
         self.assertEqual(thresh["seq_len"], 64)
         self.assertEqual(thresh["max_words"], 48)
         self.assertEqual(thresh["max_cands"], 16)
@@ -71,25 +71,55 @@ class TestStage1Emb4MbpeAndConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_emb4_bytes(core_raw[:-1])
 
-    def test_mbpe_v2_sorts_merges_and_rejects_corruption(self) -> None:
-        vocab = [b"a", b"b", b"c", b"ab", b"bc"]
+    def test_mbpe_v3_slims_vocab_packs_merges_and_rejects_corruption(self) -> None:
+        # Include one multi-char token ("ab") that must be stripped, keeping single-codepoint and <0x0A>.
+        vocab = [b"a", b"b", b"c", b"ab", b"bc", b"<0x0A>"]
         pool = b"".join(vocab)
         offsets = [0]
         for v in vocab:
             offsets.append(offsets[-1] + len(v))
-        # Unsorted merge pairs: (1, 2) -> 4 rank 0, (0, 1) -> 3 rank 1
         merges = struct.pack("<III", 1, 2, 4) + struct.pack("<III", 0, 1, 3)
         v1 = struct.pack("<4sIIII", b"MBPE", 1, len(vocab), 2, len(pool)) + pool + struct.pack(f"<{len(offsets)}I", *offsets) + merges
-        v2 = compile_mbpe_v2_bytes(v1)
-        info = verify_mbpe_v2_bytes(v2)
-        self.assertEqual(info["version"], 2)
+        v3 = compile_mbpe_v3_bytes(v1)
+        info = verify_mbpe_v3_bytes(v3)
+        self.assertEqual(info["version"], 3)
+        self.assertEqual(info["vocabCount"], 6)
+        self.assertEqual(info["entryCount"], 4)  # a, b, c, <0x0A>
         self.assertEqual(info["mergeCount"], 2)
-        merges_off = struct.unpack_from("<I", v2, 20)[0]
-        # Binary search order must place (0, 1, rank=1, 3) before (1, 2, rank=0, 4).
-        self.assertEqual(struct.unpack_from("<IIII", v2, merges_off), (0, 1, 1, 3))
-        self.assertEqual(struct.unpack_from("<IIII", v2, merges_off + 16), (1, 2, 0, 4))
+        merges_off = struct.unpack_from("<I", v3, 24)[0]
+        # Binary search order must place (0, 1) -> (rank=1, 3) before (1, 2) -> (rank=0, 4).
+        k0 = int.from_bytes(v3[merges_off : merges_off + 5], "little")
+        k1 = int.from_bytes(v3[merges_off + 5 : merges_off + 10], "little")
+        v0 = int.from_bytes(v3[merges_off + 10 : merges_off + 15], "little")
+        v1_m = int.from_bytes(v3[merges_off + 15 : merges_off + 20], "little")
+        self.assertEqual((k0 >> 18, k0 & 0x3FFFF, v0 >> 18, v0 & 0x3FFFF), (0, 1, 1, 3))
+        self.assertEqual((k1 >> 18, k1 & 0x3FFFF, v1_m >> 18, v1_m & 0x3FFFF), (1, 2, 0, 4))
         with self.assertRaises(ValueError):
-            verify_mbpe_v2_bytes(v2[:-1])
+            verify_mbpe_v3_bytes(v3[:-1])
+        with self.assertRaises(ValueError):
+            verify_mbpe_v3_bytes(struct.pack("<4sI", b"MBPE", 2) + v3[8:])
+
+    def test_compat_id_hashes_all_base_artifacts_and_dims(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            names = (
+                "mwe_v4_L0_L4_noemb_int8.tflite",
+                "mwe_v4_L4_L12_int8.tflite",
+                "emb_core.bin",
+                "mwe_bpe.bin",
+            )
+            for name in names:
+                (d / name).write_bytes(name.encode("utf-8"))
+            cfg = {"hidden_size": 384, "max_cands": 16, "max_words": 48, "seq_len": 64, "struct_feat_dim": 15}
+            base_id = verify_mod.compute_compat_id(d, cfg)
+            # Mutating any model/vocab artifact or config dimension must change compat_id.
+            (d / "mwe_v4_L4_L12_int8.tflite").write_bytes(b"changed-hi")
+            self.assertNotEqual(base_id, verify_mod.compute_compat_id(d, cfg))
+            (d / "mwe_v4_L4_L12_int8.tflite").write_bytes(b"mwe_v4_L4_L12_int8.tflite")
+            (d / "mwe_bpe.bin").write_bytes(b"changed-bpe")
+            self.assertNotEqual(base_id, verify_mod.compute_compat_id(d, cfg))
+            (d / "mwe_bpe.bin").write_bytes(b"mwe_bpe.bin")
+            self.assertNotEqual(base_id, verify_mod.compute_compat_id(d, {**cfg, "seq_len": 128}))
 
     def test_mwe1_round_trip_and_flags(self) -> None:
         lex_en = {

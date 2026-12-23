@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a modular v5+ UnifiedMweV4 release pack (mwe_base with emb_core + MBPE v2 + per-lang delta EMB4/MWE1) without PyTorch."""
+"""Verify a modular v6+ UnifiedMweV4 release pack (mwe_base with emb_core + MBPE v3 + per-lang delta EMB4/MWE1) without PyTorch."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "train"))
 from emb4_binary import Emb4Reader, verify_emb4_bytes  # noqa: E402
-from mbpe_v2 import verify_mbpe_v2_bytes  # noqa: E402
+from mbpe_v3 import verify_mbpe_v3_bytes  # noqa: E402
 from stage1_binary import Mwe1Reader, TIER_ONEHOT_BY_CODE, TIER_TO_CODE, verify_mwe1_bytes  # noqa: E402
 from stage1_matcher import BinaryStage1Matcher, CLAUSE_BREAK_CHARS  # noqa: E402
 
@@ -32,18 +32,30 @@ LANG_REQUIRED_FILES = (
     "thresholds.json",
 )
 ALL_12 = ("en", "es", "ca", "fr", "de", "it", "pt", "nl", "pl", "sv", "ru", "uk")
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SEQ_LEN = 64
 MAX_WORDS = 48
 MAX_CANDS = 16
 STRUCT_FEAT_DIM = 15
 HIDDEN_SIZE = 384
+COMPAT_CFG_KEYS = ("hidden_size", "max_cands", "max_words", "seq_len", "struct_feat_dim")
 
 
-def compute_compat_id(lo_model_path: Path, emb_core_path: Path) -> str:
+def compute_compat_id(base_dir: Path, base_cfg: dict) -> str:
     h = hashlib.sha256()
-    h.update(lo_model_path.read_bytes())
-    h.update(emb_core_path.read_bytes())
+    for name in (
+        "mwe_v4_L0_L4_noemb_int8.tflite",
+        "mwe_v4_L4_L12_int8.tflite",
+        "emb_core.bin",
+        "mwe_bpe.bin",
+    ):
+        h.update((base_dir / name).read_bytes())
+    canon_cfg = json.dumps(
+        {k: int(base_cfg[k]) for k in COMPAT_CFG_KEYS},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    h.update(canon_cfg)
     return h.hexdigest()[:16]
 
 
@@ -58,9 +70,9 @@ def verify_mbpe_binary(path: Path) -> dict[str, int]:
     if len(raw) < 8 or raw[:4] != b"MBPE":
         raise ValueError(f"Invalid MBPE file: {path}")
     version = struct.unpack_from("<I", raw, 4)[0]
-    if version == 2:
-        return verify_mbpe_v2_bytes(raw)
-    raise ValueError(f"Expected MBPE v2, got version {version}: {path}")
+    if version == 3:
+        return verify_mbpe_v3_bytes(raw)
+    raise ValueError(f"Expected MBPE v3, got version {version}: {path}")
 
 
 def decode_fixed_phrases(
@@ -262,9 +274,9 @@ def main() -> int:
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--base-archive", type=Path)
     parser.add_argument("--lang-archives-dir", type=Path)
-    parser.add_argument("--version", default="v5")
-    parser.add_argument("--max-base-mb", type=float, default=32.0)
-    parser.add_argument("--max-lang-mb", type=float, default=7.0)
+    parser.add_argument("--version", default="v6")
+    parser.add_argument("--max-base-mb", type=float, default=28.0)
+    parser.add_argument("--max-lang-mb", type=float, default=5.5)
     parser.add_argument("--check-thresholds", type=Path)
     parser.add_argument("--eval-report", type=Path)
     parser.add_argument("--strict-parity", action="store_true")
@@ -291,7 +303,7 @@ def main() -> int:
 
     lo_path = args.base_dir / "mwe_v4_L0_L4_noemb_int8.tflite"
     core_emb_path = args.base_dir / "emb_core.bin"
-    expected_compat = compute_compat_id(lo_path, core_emb_path)
+    expected_compat = compute_compat_id(args.base_dir, base_cfg)
     if base_cfg.get("compat_id") != expected_compat:
         raise ValueError(f"base_config.json compat_id mismatch: {base_cfg.get('compat_id')} != {expected_compat}")
 
