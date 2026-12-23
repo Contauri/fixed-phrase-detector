@@ -19,7 +19,7 @@ This repository holds the 12-language on-device fixed-phrase (multiword expressi
 
 ## Per-language pack sizes and Gold metrics (`v8`)
 
-`Ship EE` reports the actual on-device configuration from [config/thresholds.json](config/thresholds.json) with `L4` early exit enabled (`tau = 2.5`, `ov_max = 0.25`). The last three columns compare `v8` apples-to-apples against the full-vocab FP32 R2 reference (`modeB`, `use_ov = true`, `ov_th = max(r2_th, 2.5)`) at R2's F1-optimal threshold.
+`Ship EE` reports the actual on-device configuration from [config/thresholds.json](config/thresholds.json) with `L4` early exit enabled (`tau = 2.5`, `ov_max = 0.25`). The last three columns compare `v8` apples-to-apples against the full-vocab FP32 R2 reference (`modeB`, `use_ov = true`, `ov_th = max(r2_th, 2.5)`) at R2's F1-optimal threshold. Raw metrics are saved in [eval/v8_modular_eval_report.json](eval/v8_modular_eval_report.json).
 
 | Lang | Archive (`gz`) | Delta `emb.bin` (`vocab`) | `stage1.bin` raw | `extraOovPct` | Ship EE P / R / F1 (`ee%`) | `modeB@r2_th` L12 / EE | R2 F1 (`dL12` / `dEE`) | `s1_th` | `ov_th` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

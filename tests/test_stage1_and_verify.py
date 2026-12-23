@@ -281,6 +281,15 @@ class TestStage1Emb4MbpeAndConfig(unittest.TestCase):
         nonzero_init = hdr6 + b"ab" + b"\x00\x00" + struct.pack("<III", 1, 1, 2)
         with self.assertRaises(ValueError):
             verify_mbpe_v3_bytes(nonzero_init)
+        # Merge rank >= merge_count (rank=2 with merge_count=2)
+        hdr7 = struct.pack("<4sIIIIII", b"MBPE", 3, 8, 2, 2, 2, 52)
+        key0 = ((1 << 18) | 2).to_bytes(5, "little")
+        key1 = ((2 << 18) | 3).to_bytes(5, "little")
+        val0 = ((0 << 18) | 4).to_bytes(5, "little")
+        val1 = ((2 << 18) | 5).to_bytes(5, "little")
+        bad_rank = hdr7 + b"ab\x00\x00" + struct.pack("<IIIII", 1, 2, 0, 1, 2) + key0 + key1 + val0 + val1
+        with self.assertRaises(ValueError):
+            verify_mbpe_v3_bytes(bad_rank)
 
     def test_classify_phrase_mismatch_closes_row_and_neighbor_bypasses(self) -> None:
         import numpy as np
@@ -404,6 +413,14 @@ class TestStage1Emb4MbpeAndConfig(unittest.TestCase):
             cfg=cfg_ov, borderline_margin=0.35,
         )
         self.assertFalse(v10["borderline"])
+
+        # Dropped fast_path span must FAIL even when a duplicate candidate has a borderline margin
+        v11 = verify_mod.classify_phrase_mismatch(
+            got_phrases=[], exp_phrases=[[1, 2]], cand_logit_by_span={(1, 2): 1.55},
+            s1_keys={(1, 2)}, kept=kept, tok_use=tok_zero, pair_use=pair_zero,
+            cfg=cfg_no_ov, borderline_margin=0.35, fast_path_keys={(1, 2)},
+        )
+        self.assertFalse(v11["borderline"])
 
 
 if __name__ == "__main__":

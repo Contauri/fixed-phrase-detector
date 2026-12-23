@@ -346,6 +346,7 @@ def classify_phrase_mismatch(
     cfg: dict,
     borderline_margin: float,
     alt_phrases: list[list[int]] | None = None,
+    fast_path_keys: set[tuple[int, ...]] | None = None,
 ) -> dict:
     """Classify a phrase mismatch as borderline only if verified by logit margin, +-margin OV envelope, or exact L4/L12 flip."""
     got_set = {tuple(sorted(sp)) for sp in got_phrases}
@@ -364,7 +365,10 @@ def classify_phrase_mismatch(
     ov_lo: set[tuple[int, ...]] | None = None
     all_ok = True
     for sp in sorted(diff_spans):
-        if sp in cand_logit_by_span:
+        if fast_path_keys is not None and sp in fast_path_keys:
+            # Dropped or extra fast_path span is never borderline, even with a duplicate candidate.
+            all_ok = False
+        elif sp in cand_logit_by_span:
             m = cand_logit_by_span[sp] - float(cfg["s1_th"])
             span_margins[str(list(sp))] = round(m, 4)
             if abs(m) > borderline_margin:
@@ -564,7 +568,7 @@ def main() -> int:
         for tid, exp_head in zip(probe_ids, probe_vals):
             full_vec = emb_reader.dequantize_token_with_fallback_list(int(tid), core_emb)
             got = [full_vec[d] for d in probe_dims] if probe_dims else full_vec[: len(exp_head)]
-            if len(got) != len(exp_head) or max((abs(g - float(e)) for g, e in zip(got, exp_head)), default=0.0) > 1e-5:
+            if not exp_head or len(got) != len(exp_head) or max((abs(g - float(e)) for g, e in zip(got, exp_head)), default=0.0) > 1e-5:
                 row_emb_ok = False
                 break
         if row_emb_ok:
@@ -587,7 +591,8 @@ def main() -> int:
         tok_use = None
         pair_use = None
         kept = [int(x) for x in row["kept_token_ids"]]
-        s1_keys: set[tuple[int, ...]] = {tuple(h["token_ids"]) for h in fp_hits}
+        fp_keys: set[tuple[int, ...]] = {tuple(sorted(h["token_ids"])) for h in fp_hits}
+        s1_keys: set[tuple[int, ...]] = set(fp_keys)
         if not vh and not cfg["use_ov"]:
             pool = [{"token_ids": h["token_ids"], "score": 100.0} for h in fp_hits]
             got_phrases = sorted(sorted(c["token_ids"]) for c in dedup_by_score(pool))
@@ -655,13 +660,14 @@ def main() -> int:
                 got_phrases=got_phrases,
                 exp_phrases=exp_phrases,
                 cand_logit_by_span=cand_logit_by_span,
-                s1_keys=s1_keys,
+                s1_keys=fp_keys | set(cand_logit_by_span.keys()),
                 kept=kept,
                 tok_use=tok_use,
                 pair_use=pair_use,
                 cfg=cfg,
                 borderline_margin=args.borderline_margin,
                 alt_phrases=alt_phrases,
+                fast_path_keys=fp_keys,
             )
             mismatches.append({
                 "kind": "phrases",

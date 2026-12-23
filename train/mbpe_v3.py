@@ -265,8 +265,8 @@ def verify_mbpe_v3_bytes(raw: bytes) -> dict[str, int]:
         m_id = val & ID_MASK
         if l_id >= vocab_count or r_id >= vocab_count or m_id >= vocab_count:
             raise ValueError(f"MBPE v3 merge token ID out of range at {i}: ({l_id}, {r_id}) -> {m_id}")
-        if rank >= MAX_MERGE_COUNT:
-            raise ValueError(f"MBPE v3 merge rank out of range at {i}: {rank}")
+        if rank >= merge_count:
+            raise ValueError(f"MBPE v3 merge rank out of range at {i}: {rank} >= {merge_count}")
         prev_key = key
 
     return {
