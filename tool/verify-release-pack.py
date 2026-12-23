@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a v3+ UnifiedMweV4 LiteRT + MWE1 binary release pack without PyTorch."""
+"""Verify a modular v4+ UnifiedMweV4 release pack (mwe_base + per-language EMB4/MWE1 packs) without PyTorch."""
 
 from __future__ import annotations
 
@@ -13,27 +13,35 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "train"))
+from emb4_binary import Emb4Reader, verify_emb4_bytes  # noqa: E402
 from stage1_binary import Mwe1Reader, TIER_ONEHOT_BY_CODE, TIER_TO_CODE, verify_mwe1_bytes  # noqa: E402
 from stage1_matcher import BinaryStage1Matcher, CLAUSE_BREAK_CHARS  # noqa: E402
 
-REQUIRED_FILES = (
-    "mwe_v4_L0_L4_emb4bb8.tflite",
+BASE_REQUIRED_FILES = (
+    "mwe_v4_L0_L4_noemb_int8.tflite",
     "mwe_v4_L4_L12_int8.tflite",
-    "mwe_stage1.bin",
     "mwe_bpe.bin",
+    "base_config.json",
+)
+LANG_REQUIRED_FILES = (
+    "emb.bin",
+    "stage1.bin",
     "thresholds.json",
 )
 ALL_12 = ("en", "es", "ca", "fr", "de", "it", "pt", "nl", "pl", "sv", "ru", "uk")
+SCHEMA_VERSION = 5
 SEQ_LEN = 64
 MAX_WORDS = 48
 MAX_CANDS = 16
 STRUCT_FEAT_DIM = 15
+HIDDEN_SIZE = 384
 MBPE_MAGIC = b"MBPE"
 MBPE_HEADER_BYTES = 20
 
 
 def sigmoid(x):
     import numpy as np
+
     return 1.0 / (1.0 + np.exp(-np.clip(x, -30.0, 30.0)))
 
 
@@ -180,7 +188,7 @@ def map_outputs(interp) -> dict[str, int]:
     out = {}
     for d in interp.get_output_details():
         sh = tuple(int(v) for v in d["shape"])
-        if sh == (1, SEQ_LEN, 384):
+        if sh == (1, SEQ_LEN, HIDDEN_SIZE):
             out["h4"] = d["index"]
         elif sh == (1, MAX_WORDS, 2):
             out["tok"] = d["index"]
@@ -193,6 +201,7 @@ def map_outputs(interp) -> dict[str, int]:
 
 def encode_tensors(row: dict, s1_hits: list[dict]) -> tuple[list, list[dict]]:
     import numpy as np
+
     toks = [{"id": int(tid), "form": str(w), "isPunct": bool(p)} for tid, w, p in zip(row["token_ids"], row["words"], row["is_punct"])][:MAX_WORDS]
     tids = [int(t["id"]) for t in toks]
     tid_to_wi = {tid: wi for wi, tid in enumerate(tids)}
@@ -252,55 +261,105 @@ def main() -> int:
     import numpy as np
     from ai_edge_litert.interpreter import Interpreter
 
-    parser = argparse.ArgumentParser(description="Verify a UnifiedMweV4 LiteRT + MWE1 release pack")
-    parser.add_argument("--assets-dir", required=True, type=Path)
+    parser = argparse.ArgumentParser(description="Verify modular UnifiedMweV4 LiteRT + EMB4 + MWE1 release packs")
+    parser.add_argument("--base-dir", required=True, type=Path)
+    parser.add_argument("--langs-dir", required=True, type=Path)
     parser.add_argument("--fixture", required=True, type=Path)
-    parser.add_argument("--archive", type=Path)
-    parser.add_argument("--max-archive-mb", type=float, default=55.0)
+    parser.add_argument("--base-archive", type=Path)
+    parser.add_argument("--lang-archives-dir", type=Path)
+    parser.add_argument("--version", default="v4")
+    parser.add_argument("--max-base-mb", type=float, default=30.0)
+    parser.add_argument("--max-lang-mb", type=float, default=8.5)
     parser.add_argument("--check-thresholds", type=Path)
     parser.add_argument("--strict-parity", action="store_true")
     parser.add_argument("--max-mismatches", type=int, default=0)
     parser.add_argument("--write-metrics", type=Path)
     args = parser.parse_args()
 
-    for name in REQUIRED_FILES:
-        p = args.assets_dir / name
+    for name in BASE_REQUIRED_FILES:
+        p = args.base_dir / name
         if not p.is_file() or p.stat().st_size == 0:
-            raise FileNotFoundError(f"Missing or empty asset: {p}")
+            raise FileNotFoundError(f"Missing or empty base asset: {p}")
 
-    archive_mb = None
-    if args.archive is not None:
-        archive_mb = args.archive.stat().st_size / (1024 * 1024)
-        if archive_mb > args.max_archive_mb:
-            raise ValueError(f"Archive {archive_mb:.2f} MB exceeds {args.max_archive_mb:.2f} MB")
+    base_archive_mb = None
+    if args.base_archive is not None:
+        base_archive_mb = args.base_archive.stat().st_size / (1024 * 1024)
+        if base_archive_mb > args.max_base_mb:
+            raise ValueError(f"Base archive {base_archive_mb:.2f} MB exceeds {args.max_base_mb:.2f} MB")
 
-    thresh = json.loads((args.assets_dir / "thresholds.json").read_text(encoding="utf-8"))
-    if thresh.get("schema_version") != 4:
-        raise ValueError(f"Expected schema_version 4, got {thresh.get('schema_version')}")
-    missing_langs = [l for l in ALL_12 if l not in thresh.get("per_lang", {})]
-    if missing_langs:
-        raise ValueError(f"Missing languages in thresholds.json: {missing_langs}")
-    if args.check_thresholds is not None:
-        expected = json.loads(args.check_thresholds.read_text(encoding="utf-8"))
-        if thresh != expected:
-            raise ValueError(f"Pack thresholds.json differs from {args.check_thresholds}")
+    base_cfg = json.loads((args.base_dir / "base_config.json").read_text(encoding="utf-8"))
+    if base_cfg.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError(f"Expected base_config schema_version {SCHEMA_VERSION}, got {base_cfg.get('schema_version')}")
+    if base_cfg.get("hidden_size") != HIDDEN_SIZE:
+        raise ValueError(f"Expected hidden_size {HIDDEN_SIZE}, got {base_cfg.get('hidden_size')}")
 
-    mbpe_info = verify_mbpe_binary(args.assets_dir / "mwe_bpe.bin")
-    stage1_path = args.assets_dir / "mwe_stage1.bin"
-    stage1_info = verify_mwe1_bytes(stage1_path.read_bytes())
-    reader = Mwe1Reader(stage1_path)
-    matchers = {lang: BinaryStage1Matcher(lang, reader.slice_for(lang)) for lang in ALL_12}
+    mbpe_info = verify_mbpe_binary(args.base_dir / "mwe_bpe.bin")
 
-    lo = Interpreter(model_path=str(args.assets_dir / "mwe_v4_L0_L4_emb4bb8.tflite"))
-    hi = Interpreter(model_path=str(args.assets_dir / "mwe_v4_L4_L12_int8.tflite"))
+    expected_thresh = json.loads(args.check_thresholds.read_text(encoding="utf-8")) if args.check_thresholds else None
+    if expected_thresh is not None:
+        for k in ("schema_version", "seq_len", "max_words", "max_cands", "struct_feat_dim", "hidden_size", "early_exit_tau", "early_exit_ov_max"):
+            if base_cfg.get(k) != expected_thresh.get(k):
+                raise ValueError(f"base_config.json mismatch on {k}: {base_cfg.get(k)} != {expected_thresh.get(k)}")
+
+    emb_readers: dict[str, Emb4Reader] = {}
+    matchers: dict[str, BinaryStage1Matcher] = {}
+    lang_cfgs: dict[str, dict] = {}
+    lang_metrics: dict[str, dict] = {}
+    for lang in ALL_12:
+        ldir = args.langs_dir / lang
+        for name in LANG_REQUIRED_FILES:
+            p = ldir / name
+            if not p.is_file() or p.stat().st_size == 0:
+                raise FileNotFoundError(f"Missing or empty {lang} asset: {p}")
+
+        l_archive_mb = None
+        if args.lang_archives_dir is not None:
+            arc = args.lang_archives_dir / f"contauri-mwe-lang-{lang}-{args.version}.tar.gz"
+            l_archive_mb = arc.stat().st_size / (1024 * 1024)
+            if l_archive_mb > args.max_lang_mb:
+                raise ValueError(f"{lang} archive {l_archive_mb:.2f} MB exceeds {args.max_lang_mb:.2f} MB")
+
+        l_cfg = json.loads((ldir / "thresholds.json").read_text(encoding="utf-8"))
+        if l_cfg.get("schema_version") != SCHEMA_VERSION or l_cfg.get("lang") != lang:
+            raise ValueError(f"Invalid thresholds.json for {lang}: {l_cfg}")
+        if expected_thresh is not None:
+            exp_l = expected_thresh["per_lang"][lang]
+            for k in ("s1_th", "ov_th", "use_ov"):
+                if l_cfg.get(k) != exp_l.get(k):
+                    raise ValueError(f"{lang} thresholds.json mismatch on {k}: {l_cfg.get(k)} != {exp_l.get(k)}")
+        lang_cfgs[lang] = l_cfg
+
+        emb_raw = (ldir / "emb.bin").read_bytes()
+        emb_info = verify_emb4_bytes(emb_raw)
+        if emb_info["hiddenSize"] != HIDDEN_SIZE:
+            raise ValueError(f"{lang} EMB4 hiddenSize {emb_info['hiddenSize']} != {HIDDEN_SIZE}")
+        emb_readers[lang] = Emb4Reader(emb_raw)
+
+        s1_path = ldir / "stage1.bin"
+        s1_info = verify_mwe1_bytes(s1_path.read_bytes())
+        if s1_info["langCount"] != 1:
+            raise ValueError(f"{lang} stage1.bin must contain 1 language, got {s1_info['langCount']}")
+        reader = Mwe1Reader(s1_path)
+        matchers[lang] = BinaryStage1Matcher(lang, reader.slice_for(lang))
+
+        lang_metrics[lang] = {
+            "archiveMb": round(l_archive_mb, 2) if l_archive_mb is not None else None,
+            "embRawMb": round(len(emb_raw) / (1024 * 1024), 2),
+            "embVocab": emb_info["vocabCount"],
+            "stage1RawMb": round(s1_path.stat().st_size / (1024 * 1024), 2),
+        }
+
+    lo = Interpreter(model_path=str(args.base_dir / "mwe_v4_L0_L4_noemb_int8.tflite"))
+    hi = Interpreter(model_path=str(args.base_dir / "mwe_v4_L4_L12_int8.tflite"))
     lo.allocate_tensors()
     hi.allocate_tensors()
     lo_in, lo_out = map_inputs(lo), map_outputs(lo)
     hi_in, hi_out = map_inputs(hi), map_outputs(hi)
 
-    tau = float(thresh["early_exit_tau"])
-    ov_max = float(thresh["early_exit_ov_max"])
+    tau = float(base_cfg["early_exit_tau"])
+    ov_max = float(base_cfg["early_exit_ov_max"])
     rows = json.loads(args.fixture.read_text(encoding="utf-8"))
+    emb_matches = 0
     s1_matches = 0
     phrase_matches = 0
     exited = 0
@@ -309,7 +368,22 @@ def main() -> int:
 
     for row in rows:
         lang = row["lang"]
-        cfg = thresh["per_lang"][lang]
+        cfg = lang_cfgs[lang]
+        emb_reader = emb_readers[lang]
+
+        probe_ids = row.get("emb_probe_token_ids", [])
+        probe_vals = row.get("emb_probe_values", [])
+        row_emb_ok = len(probe_ids) == len(probe_vals)
+        for tid, exp_head in zip(probe_ids, probe_vals):
+            got = emb_reader.dequantize_token_list(int(tid))[: len(exp_head)]
+            if max((abs(g - float(e)) for g, e in zip(got, exp_head)), default=0.0) > 1e-5:
+                row_emb_ok = False
+                break
+        if row_emb_ok:
+            emb_matches += 1
+        else:
+            mismatches.append({"kind": "emb4", "lang": lang, "text": row["text"]})
+
         toks = [{"id": int(tid), "form": str(w), "isPunct": bool(p)} for tid, w, p in zip(row["token_ids"], row["words"], row["is_punct"])][:MAX_WORDS]
         s1_hits = [h for h in matchers[lang].match_tokens(toks) if len(h["token_ids"]) >= 2]
         got_s1 = sorted(sorted(h["token_ids"]) for h in s1_hits)
@@ -326,7 +400,8 @@ def main() -> int:
             lats.append(0.0)
         else:
             t0 = time.perf_counter()
-            for idx, arr in zip(lo_in, tens):
+            embeds = emb_reader.embed_sequence_np(tens[0][0].tolist())
+            for idx, arr in zip(lo_in, [embeds] + tens[1:]):
                 lo.set_tensor(idx, arr)
             lo.invoke()
             h4 = np.asarray(lo.get_tensor(lo_out["h4"]))
@@ -387,17 +462,19 @@ def main() -> int:
     p50 = ls[len(ls) // 2] if ls else 0.0
     p95 = ls[min(len(ls) - 1, math.ceil(0.95 * len(ls)) - 1)] if ls else 0.0
     metrics = {
+        "schemaVersion": SCHEMA_VERSION,
+        "version": args.version,
         "totalRows": len(rows),
+        "embMatches": emb_matches,
         "stage1Matches": s1_matches,
         "phraseMatches": phrase_matches,
         "mismatchCount": len(mismatches),
         "earlyExitPct": round(exited / max(1, len(rows)) * 100.0, 1),
-        "archiveMb": round(archive_mb, 2) if archive_mb is not None else None,
-        "loModelMb": round((args.assets_dir / "mwe_v4_L0_L4_emb4bb8.tflite").stat().st_size / (1024 * 1024), 2),
-        "hiModelMb": round((args.assets_dir / "mwe_v4_L4_L12_int8.tflite").stat().st_size / (1024 * 1024), 2),
-        "stage1Mb": round(stage1_path.stat().st_size / (1024 * 1024), 2),
-        "stage1Langs": stage1_info["langCount"],
+        "baseArchiveMb": round(base_archive_mb, 2) if base_archive_mb is not None else None,
+        "loNoEmbRawMb": round((args.base_dir / "mwe_v4_L0_L4_noemb_int8.tflite").stat().st_size / (1024 * 1024), 2),
+        "hiRawMb": round((args.base_dir / "mwe_v4_L4_L12_int8.tflite").stat().st_size / (1024 * 1024), 2),
         "mbpe": mbpe_info,
+        "languages": lang_metrics,
         "sentenceP50Ms": round(p50, 2),
         "sentenceP95Ms": round(p95, 2),
         "mismatches": mismatches,

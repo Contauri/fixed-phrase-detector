@@ -20,7 +20,7 @@ defaults:
 
 jobs:
   verify:
-    name: Verify checksums, MWE1/MBPE binaries, and split LiteRT parity
+    name: Verify checksums, EMB4/MWE1/MBPE binaries, and modular LiteRT parity
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -47,23 +47,29 @@ jobs:
           if [[ -z "$tag" ]]; then
             tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName')"
           fi
-          asset="contauri-mwe-model-${tag}.tar.gz"
           work="$RUNNER_TEMP/verify-pack"
-          assets="$work/assets"
+          base_dir="$work/base"
+          langs_dir="$work/lang"
           rm -rf "$work"
-          mkdir -p "$assets"
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
-            --pattern "$asset" \
-            --pattern "parity_fixture.json" \
-            --pattern "metrics.json" \
-            --pattern "SHA256SUMS.txt" \
-            --dir "$work"
+          mkdir -p "$base_dir" "$langs_dir"
+
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$work"
           (cd "$work" && sha256sum -c SHA256SUMS.txt)
-          tar -xzf "$work/$asset" -C "$assets"
+
+          base_asset="contauri-mwe-base-${tag}.tar.gz"
+          tar -xzf "$work/$base_asset" -C "$base_dir"
+          for lang in en es ca fr de it pt nl pl sv ru uk; do
+            mkdir -p "$langs_dir/$lang"
+            tar -xzf "$work/contauri-mwe-lang-${lang}-${tag}.tar.gz" -C "$langs_dir/$lang"
+          done
+
           # Allow 1 borderline mismatch for XNNPACK x86_64 vs ARM64 rounding.
           python3 tool/verify-release-pack.py \
-            --assets-dir "$assets" \
+            --base-dir "$base_dir" \
+            --langs-dir "$langs_dir" \
             --fixture "$work/parity_fixture.json" \
-            --archive "$work/$asset" \
+            --base-archive "$work/$base_asset" \
+            --lang-archives-dir "$work" \
+            --version "$tag" \
             --strict-parity \
             --max-mismatches 1

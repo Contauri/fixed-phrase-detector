@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: New release tag to publish (for example v4)
+        description: New release tag to publish (for example v5)
         required: true
         type: string
       source_tag:
-        description: Existing release tag providing split LiteRT models, mwe_stage1.bin, mwe_bpe.bin, and parity_fixture.json
+        description: Existing modular release tag providing base models, EMB4 tables, MWE1 slices, and parity_fixture.json
         required: true
-        default: v3
+        default: v4
         type: string
       strict_parity:
         description: Fail if parity_fixture.json spans change under config/thresholds.json
@@ -47,7 +47,7 @@ jobs:
       - name: Install LiteRT verifier dependencies
         run: python3 -m pip install --upgrade pip && python3 -m pip install ai-edge-litert numpy
 
-      - name: Repack and verify candidate pack
+      - name: Repack and verify modular candidate packs
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
@@ -58,38 +58,78 @@ jobs:
             echo "Invalid version tag: $VERSION" >&2
             exit 1
           fi
-          src_asset="contauri-mwe-model-${SOURCE_TAG}.tar.gz"
-          out_asset="contauri-mwe-model-${VERSION}.tar.gz"
           work="$RUNNER_TEMP/repack"
-          stage="$work/stage"
+          src="$work/src"
+          base_dir="$work/stage/base"
+          langs_dir="$work/stage/lang"
           out="$work/out"
           rm -rf "$work"
-          mkdir -p "$stage" "$out"
+          mkdir -p "$src" "$base_dir" "$langs_dir" "$out"
 
-          gh release download "$SOURCE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern "$src_asset" \
-            --pattern "parity_fixture.json" \
-            --dir "$work"
-          tar -xzf "$work/$src_asset" -C "$stage"
-          cp config/thresholds.json "$stage/thresholds.json"
-          chmod 0644 \
-            "$stage/mwe_v4_L0_L4_emb4bb8.tflite" \
-            "$stage/mwe_v4_L4_L12_int8.tflite" \
-            "$stage/mwe_stage1.bin" \
-            "$stage/mwe_bpe.bin" \
-            "$stage/thresholds.json"
-          tar -czf "$out/$out_asset" -C "$stage" \
-            mwe_v4_L0_L4_emb4bb8.tflite \
+          gh release download "$SOURCE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$src"
+          (cd "$src" && sha256sum -c SHA256SUMS.txt)
+
+          tar -xzf "$src/contauri-mwe-base-${SOURCE_TAG}.tar.gz" -C "$base_dir"
+          python3 - "$VERSION" "$base_dir/base_config.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          version, out_path = sys.argv[1], Path(sys.argv[2])
+          master = json.loads(Path("config/thresholds.json").read_text(encoding="utf-8"))
+          cfg = {
+              "schema_version": int(master["schema_version"]),
+              "model_version": version,
+              "seq_len": int(master["seq_len"]),
+              "max_words": int(master["max_words"]),
+              "max_cands": int(master["max_cands"]),
+              "struct_feat_dim": int(master["struct_feat_dim"]),
+              "hidden_size": int(master["hidden_size"]),
+              "early_exit_tau": float(master["early_exit_tau"]),
+              "early_exit_ov_max": float(master["early_exit_ov_max"]),
+              "languages": list(master["per_lang"].keys()),
+          }
+          out_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+          PY
+          base_out="contauri-mwe-base-${VERSION}.tar.gz"
+          chmod 0644 "$base_dir"/*
+          tar -czf "$out/$base_out" -C "$base_dir" \
+            mwe_v4_L0_L4_noemb_int8.tflite \
             mwe_v4_L4_L12_int8.tflite \
-            mwe_stage1.bin \
             mwe_bpe.bin \
-            thresholds.json
-          cp "$work/parity_fixture.json" "$out/parity_fixture.json"
+            base_config.json
 
+          lang_archives=()
+          for lang in en es ca fr de it pt nl pl sv ru uk; do
+            ldir="$langs_dir/$lang"
+            mkdir -p "$ldir"
+            tar -xzf "$src/contauri-mwe-lang-${lang}-${SOURCE_TAG}.tar.gz" -C "$ldir"
+            python3 - "$lang" "$ldir/thresholds.json" <<'PY'
+            import json, sys
+            from pathlib import Path
+            lang, out_path = sys.argv[1], Path(sys.argv[2])
+            master = json.loads(Path("config/thresholds.json").read_text(encoding="utf-8"))
+            lc = master["per_lang"][lang]
+            out_path.write_text(json.dumps({
+                "schema_version": int(master["schema_version"]),
+                "lang": lang,
+                "s1_th": float(lc["s1_th"]),
+                "ov_th": float(lc["ov_th"]),
+                "use_ov": bool(lc["use_ov"]),
+            }, indent=2) + "\n", encoding="utf-8")
+            PY
+            chmod 0644 "$ldir"/*
+            l_out="contauri-mwe-lang-${lang}-${VERSION}.tar.gz"
+            lang_archives+=("$l_out")
+            tar -czf "$out/$l_out" -C "$ldir" emb.bin stage1.bin thresholds.json
+          done
+
+          cp "$src/parity_fixture.json" "$out/parity_fixture.json"
           flags=(
-            --assets-dir "$stage"
+            --base-dir "$base_dir"
+            --langs-dir "$langs_dir"
             --fixture "$out/parity_fixture.json"
-            --archive "$out/$out_asset"
+            --base-archive "$out/$base_out"
+            --lang-archives-dir "$out"
+            --version "$VERSION"
             --check-thresholds config/thresholds.json
             --write-metrics "$out/metrics.json"
           )
@@ -98,7 +138,7 @@ jobs:
             flags+=(--strict-parity --max-mismatches 1)
           fi
           python3 tool/verify-release-pack.py "${flags[@]}"
-          (cd "$out" && sha256sum "$out_asset" parity_fixture.json metrics.json > SHA256SUMS.txt)
+          (cd "$out" && sha256sum "$base_out" "${lang_archives[@]}" parity_fixture.json metrics.json > SHA256SUMS.txt)
 
       - id: pack
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -128,18 +168,19 @@ jobs:
           SOURCE_TAG: ${{ needs.verify.outputs.source_tag }}
         run: |
           dir="$RUNNER_TEMP/release-out"
-          asset="contauri-mwe-model-${VERSION}.tar.gz"
+          base_asset="contauri-mwe-base-${VERSION}.tar.gz"
           (cd "$dir" && sha256sum -c SHA256SUMS.txt)
-          sha256="$(awk -v f="$asset" '$2 == f {print $1}' "$dir/SHA256SUMS.txt")"
-          notes="12-language UnifiedMweV4 split LiteRT + MWE1 v1 binary lexicon repacked from ${SOURCE_TAG} with config/thresholds.json (${asset}, SHA-256 ${sha256})."
+          sha256="$(awk -v f="$base_asset" '$2 == f {print $1}' "$dir/SHA256SUMS.txt")"
+          files=("$dir/$base_asset" "$dir/parity_fixture.json" "$dir/metrics.json" "$dir/SHA256SUMS.txt")
+          for lang in en es ca fr de it pt nl pl sv ru uk; do
+            files+=("$dir/contauri-mwe-lang-${lang}-${VERSION}.tar.gz")
+          done
+          notes="Modular 12-language UnifiedMweV4 release repacked from ${SOURCE_TAG} with config/thresholds.json (${base_asset}, SHA-256 ${sha256})."
           if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$VERSION" \
-              "$dir/$asset" "$dir/parity_fixture.json" "$dir/metrics.json" "$dir/SHA256SUMS.txt" \
-              --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$VERSION" \
-              "$dir/$asset" "$dir/parity_fixture.json" "$dir/metrics.json" "$dir/SHA256SUMS.txt" \
+            gh release create "$VERSION" "${files[@]}" \
               --repo "$GITHUB_REPOSITORY" \
-              --title "${VERSION}: 12-language UnifiedMweV4 LiteRT + MWE1 binary lexicon pack" \
+              --title "${VERSION}: modular 12-language UnifiedMweV4 packs" \
               --notes "$notes"
           fi

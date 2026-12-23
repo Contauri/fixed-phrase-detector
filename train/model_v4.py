@@ -352,6 +352,20 @@ class UnifiedMweV4(nn.Module):
             return {"full_attention": full_mask, "sliding_attention": full_mask + win_block}
         return build_clean_masks(self.backbone.config, hidden_states, attention_mask, export_mode=False)
 
+    def forward_L0_L4_from_embeds(self, inputs_embeds: torch.Tensor, attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden_states = self.backbone.embeddings(inputs_embeds=inputs_embeds)
+
+        layers_lo = list(self.backbone.layers)[: self.exit_layer]
+        mask_map = self._build_masks(hidden_states, attention_mask)
+        pos_emb = self._compute_rotary(hidden_states, [l.attention_type for l in layers_lo])
+        for layer in layers_lo:
+            hidden_states = layer(
+                hidden_states,
+                attention_mask=mask_map[layer.attention_type],
+                position_embeddings=pos_emb[layer.attention_type],
+            )
+        return hidden_states, self.exit_norm(hidden_states)
+
     def forward_L0_L4(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         pruned_ids = self.orig_to_pruned[input_ids.clamp(0, self.orig_vocab_size - 1)]
         if self.emb_rank > 0:
@@ -367,18 +381,7 @@ class UnifiedMweV4(nn.Module):
                 inputs_embeds = F.embedding(pruned_ids, w_q, padding_idx=self.emb_table.padding_idx)
             else:
                 inputs_embeds = self.emb_table(pruned_ids)
-        hidden_states = self.backbone.embeddings(inputs_embeds=inputs_embeds)
-
-        layers_lo = list(self.backbone.layers)[: self.exit_layer]
-        mask_map = self._build_masks(hidden_states, attention_mask)
-        pos_emb = self._compute_rotary(hidden_states, [l.attention_type for l in layers_lo])
-        for layer in layers_lo:
-            hidden_states = layer(
-                hidden_states,
-                attention_mask=mask_map[layer.attention_type],
-                position_embeddings=pos_emb[layer.attention_type],
-            )
-        return hidden_states, self.exit_norm(hidden_states)
+        return self.forward_L0_L4_from_embeds(inputs_embeds, attention_mask)
 
     def forward_L4_L12(self, h_L4: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
         hidden_states = h_L4
@@ -437,6 +440,33 @@ class ExportL0L4(nn.Module):
         cand_struct: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         h_L4, sub_h_L4 = self.core.forward_L0_L4(input_ids, attention_mask)
+        tok4, pair4, cand4 = self.core.head_L4(
+            sub_h_L4, word_pool_matrix, word_valid, cand_mean_mask, cand_start_mask, cand_end_mask, cand_ctx_mask, cand_tok_bin, cand_struct
+        )
+        return h_L4, tok4, pair4, cand4
+
+
+class ExportL0L4NoEmb(nn.Module):
+    """Standalone LiteRT wrapper for L0..L4 + Exit Head taking pre-embedded inputs."""
+
+    def __init__(self, core: UnifiedMweV4) -> None:
+        super().__init__()
+        self.core = core
+
+    def forward(
+        self,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor,
+        word_pool_matrix: torch.Tensor,
+        word_valid: torch.Tensor,
+        cand_mean_mask: torch.Tensor,
+        cand_start_mask: torch.Tensor,
+        cand_end_mask: torch.Tensor,
+        cand_ctx_mask: torch.Tensor,
+        cand_tok_bin: torch.Tensor,
+        cand_struct: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        h_L4, sub_h_L4 = self.core.forward_L0_L4_from_embeds(inputs_embeds, attention_mask)
         tok4, pair4, cand4 = self.core.head_L4(
             sub_h_L4, word_pool_matrix, word_valid, cand_mean_mask, cand_start_mask, cand_end_mask, cand_ctx_mask, cand_tok_bin, cand_struct
         )

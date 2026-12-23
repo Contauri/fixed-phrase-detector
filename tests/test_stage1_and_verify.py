@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for MWE1 v1 binary compilation, Stage 1 morphosyntax, thresholds, and decoder."""
+"""Unit tests for MWE1 v1, EMB4 v1, Stage 1 morphosyntax, thresholds, and decoder."""
 
 from __future__ import annotations
 
@@ -13,25 +13,60 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "train"))
 sys.path.insert(0, str(REPO_ROOT / "tool"))
 
+from emb4_binary import Emb4Reader, compile_emb4_bytes, verify_emb4_bytes  # noqa: E402
 from stage1_binary import Mwe1Reader, compile_language_slice, verify_mwe1_bytes, write_mwe1_bundle  # noqa: E402
 from stage1_matcher import BinaryStage1Matcher, FLEX_REVERSIBLE_LANGS, tokenize_surface  # noqa: E402
 
 verify_mod = __import__("verify-release-pack")
 
 
-class TestStage1AndConfig(unittest.TestCase):
+class TestStage1Emb4AndConfig(unittest.TestCase):
     def test_thresholds_schema_covers_all_12_languages(self) -> None:
         thresh = json.loads((REPO_ROOT / "config" / "thresholds.json").read_text(encoding="utf-8"))
-        self.assertEqual(thresh["schema_version"], 4)
+        self.assertEqual(thresh["schema_version"], 5)
         self.assertEqual(thresh["seq_len"], 64)
         self.assertEqual(thresh["max_words"], 48)
         self.assertEqual(thresh["max_cands"], 16)
         self.assertEqual(thresh["struct_feat_dim"], 15)
+        self.assertEqual(thresh["hidden_size"], 384)
         for lang in verify_mod.ALL_12:
             cfg = thresh["per_lang"][lang]
             self.assertIn("s1_th", cfg)
             self.assertIn("ov_th", cfg)
             self.assertIsInstance(cfg["use_ov"], bool)
+
+    def test_emb4_roundtrip_unk_fallback_and_corruption_refusal(self) -> None:
+        token_ids = [0, 3, 42]
+        rows = [
+            [0.0] * 32,
+            [0.5 * ((i % 4) - 1.5) for i in range(32)],
+            [1.0 if i % 2 == 0 else -1.0 for i in range(32)],
+        ]
+        raw = compile_emb4_bytes(token_ids, rows, unk_token_id=3, block_size=32)
+        info = verify_emb4_bytes(raw)
+        self.assertEqual(info["vocabCount"], 3)
+        self.assertEqual(info["hiddenSize"], 32)
+        self.assertEqual(info["unkRowIdx"], 1)
+
+        reader = Emb4Reader(raw)
+        self.assertEqual(reader.row_for_token(0), 0)
+        self.assertEqual(reader.row_for_token(3), 1)
+        self.assertEqual(reader.row_for_token(42), 2)
+        self.assertEqual(reader.row_for_token(999999), 1)
+        self.assertEqual(reader.row_for_token(-1), 1)
+        got_unk = reader.dequantize_token_list(999999)
+        self.assertEqual(got_unk, reader.dequantize_token_list(3))
+        got_42 = reader.dequantize_token_list(42)
+        for a, b in zip(got_42, rows[2]):
+            self.assertAlmostEqual(a, b, delta=0.05)
+
+        bad_magic = b"X" + raw[1:]
+        with self.assertRaises(ValueError):
+            verify_emb4_bytes(bad_magic)
+        with self.assertRaises(ValueError):
+            verify_emb4_bytes(raw[:-1])
+        with self.assertRaises(ValueError):
+            compile_emb4_bytes([3, 3], rows[:2], unk_token_id=3, block_size=32)
 
     def test_mwe1_round_trip_and_flags(self) -> None:
         lex_en = {

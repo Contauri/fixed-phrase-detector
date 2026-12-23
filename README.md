@@ -2,53 +2,44 @@
 
 This repository holds the 12-language on-device fixed-phrase (multiword expression) detector used by Contauri (`en`, `es`, `ca`, `fr`, `de`, `it`, `pt`, `nl`, `pl`, `sv`, `ru`, `uk`).
 
-## Architecture
+## Architecture (`v4` modular packs)
 
-`UnifiedMweV4` runs a single-pass shared encoder (`jhu-clsp/mmBERT-small`, 12 layers, `SEQ_LEN=64`, balanced 64,000-token vocabulary) paired with a flat memory-mapped Stage 1 lexicon (`MWE1` v1):
+`UnifiedMweV4` runs a shared encoder (`jhu-clsp/mmBERT-small`, 12 layers, `SEQ_LEN=64`) split into one base pack and one pack per language. A learner downloads only the base pack and the languages they read.
 
-1. **Stage 1 lexicon (`mwe_stage1.bin`, `MWE1` v1).** Self-contained per-language binary slices compiled from pruned Wiktionary/Kaikki dumps and core idiom lists. Android maps only the active book's language slice with zero JSON parsing. Supports contiguous tries, English slot templates, separable/particle verb frames, reflexive verb frames, flexible 2-3 token frames, Slavic allomorphs, Romance enclitic infinitives, and `l'/s'/m'/t'` clitic stripping.
-2. **Split LiteRT early-exit cascade (`emb4_b32_bb8`).**
-   - `mwe_v4_L0_L4_emb4bb8.tflite` (`22.35 MB` raw): INT4 blockwise-32 embeddings plus INT8 layers 0-3 and the `L4` dual head.
-   - `mwe_v4_L4_L12_int8.tflite` (`15.79 MB` raw): INT8 layers 4-11 and the `L12` dual head.
-   - Sentences whose `L4` candidate logits clear `|logit| >= 2.5` (and whose non-Stage-1 open-vocab token probability stays below `0.25` when `use_ov` is enabled) exit at layer 4 (`45.0%` early exit rate).
-3. **Dual heads and calibrated fusion.** Each head outputs parallel Stage 1 multi-span verifier logits and open-vocab token/pair logits. Per-language thresholds in [config/thresholds.json](config/thresholds.json) fuse Stage 1 hits, zero-leakage fast-path canonicals (`aa_b`), explicit active-learning blocklist flags (`bl_active`), and optional open-vocab fallback (`use_ov`).
+1. **Shared base pack (`mwe_base`, `25.33 MB` gz).**
+   - `mwe_v4_L0_L4_noemb_int8.tflite` (`8.19 MB` raw, `6.86 MB` gz): INT8 layers 0-3 and the `L4` dual head taking pre-embedded `inputs_embeds: [1, 64, 384]`.
+   - `mwe_v4_L4_L12_int8.tflite` (`15.79 MB` raw, `13.58 MB` gz): INT8 layers 4-11 and the `L12` dual head.
+   - `mwe_bpe.bin` (`9.46 MB` raw, `4.91 MB` gz): `MBPE` v1 binary tokenizer.
+   - `base_config.json`: schema v5 sequence limits, `hidden_size = 384`, and `L4` early-exit gates (`tau = 2.5`, `ov_max = 0.25`).
+2. **Per-language pack (`mwe_lang_<lang>`, `1.37-8.31 MB` gz each).**
+   - `emb.bin` (`EMB4` v1): memory-mapped per-language INT4 blockwise-32 embedding table with sorted `u32` token IDs, IEEE-754 binary16 scales, and `UNK` fallback.
+   - `stage1.bin` (`MWE1` v1, single language slice): memory-mapped Stage 1 lexicon supporting contiguous tries, English slot templates, separable/particle verbs, reflexive verbs, flexible 2-3 token frames, Slavic allomorphs, Romance enclitic infinitives, and `l'/s'/m'/t'` clitic stripping.
+   - `thresholds.json`: schema v5 per-language `s1_th`, `ov_th`, and `use_ov` values sourced from [config/thresholds.json](config/thresholds.json).
 
-## Pack contents (`v3`)
+## Per-language pack sizes (`v4`)
 
-| File | Size | Purpose |
-| --- | --- | --- |
-| `mwe_v4_L0_L4_emb4bb8.tflite` | `22.35 MB` raw | Layers 0-3 plus `L4` exit head |
-| `mwe_v4_L4_L12_int8.tflite` | `15.79 MB` raw | Layers 4-11 plus `L12` final head |
-| `mwe_stage1.bin` | `28.32 MB` raw (`8.73 MB` gz) | 12-language `MWE1` v1 `mmap` Stage 1 lexicon |
-| `mwe_bpe.bin` | `9.50 MB` raw | `MBPE` v1 binary tokenizer |
-| `thresholds.json` | `< 1 KB` | Schema v4 per-language thresholds and early-exit gates |
-
-Archive size (`contauri-mwe-model-v3.tar.gz`) is `45.79 MB`.
-
-## Benchmark summary (`v3`)
-
-- **FP32 to LiteRT parity:** `pearson_r_12 = 0.99716`, `pearson_r_4 = 0.99797`, `mae_12 = 0.3863`.
-- **CPU latency (host XNNPACK):** `12.24 ms` p50 full single pass, `9.06 ms` weighted average with `L4` early exit (`45.0%` exit at `tau = 2.5`).
-- **Real-book precision:** All 12 languages audited with Sonnet on frozen real-book corpora.
-
-| Lang | Gold `modeB` F1 | `s1_th` | Yield (`hits/20s`) | Real-book precision (pooled / fresh) | `ov_th` |
+| Lang | Archive (`gz`) | `emb.bin` raw (`vocab`) | `stage1.bin` raw | `s1_th` | `ov_th` |
 | --- | --- | --- | --- | --- | --- |
-| `en` | `75.3` (`en`: `27.4`) | `1.5` | `5.21` | `97.6%` (`j=250, u=3`) | Off |
-| `es` | `66.2` | `1.0` | `5.46` | `95.8%` (`j=48`) | Off |
-| `ca` | `64.6` | `2.0` | `3.58` | `97.4%` (`j=76`) / fresh `95.6%` | Off |
-| `fr` | `50.5` | `1.5` | `5.58` | `97.2%` (`j=107`) / fresh `100.0%` | Off |
-| `de` | `71.2` | `1.0` | `6.07` | `95.5%` (`j=269, u=7`) | Off |
-| `it` | `68.6` | `1.5` | `4.51` | `96.2%` (`j=104`) / fresh `96.0%` | `3.0` |
-| `pt` | `69.5` | `2.5` | `2.78` | `95.5%` (`j=67`) | Off |
-| `nl` | `67.1` | `1.0` | `2.89` | `98.0%` (`j=50`) | `3.0` |
-| `pl` | `73.3` | `1.0` | `2.80` | `98.0%` (`j=50`) | `3.0` |
-| `sv` | `66.8` | `1.5` | `3.16` | `94.0%` (`j=83`) / fresh `95.9%` | `3.0` |
-| `ru` | `68.7` | `1.0` | `3.59` | `98.0%` (`j=50`) | `3.0` |
-| `uk` | `78.0` | `1.0` | `3.08` | `98.0%` (`j=152, u=0`) | `2.5` |
+| `en` | `5.14 MB` | `4.53 MB` (`21,574`) | `2.73 MB` | `1.5` | Off |
+| `es` | `5.00 MB` | `4.65 MB` (`22,149`) | `2.39 MB` | `1.0` | Off |
+| `ca` | `3.15 MB` | `3.34 MB` (`15,911`) | `0.26 MB` | `2.0` | Off |
+| `fr` | `8.31 MB` | `5.85 MB` (`27,867`) | `9.24 MB` | `1.5` | Off |
+| `de` | `4.02 MB` | `3.68 MB` (`17,522`) | `2.06 MB` | `1.0` | Off |
+| `it` | `3.77 MB` | `3.63 MB` (`17,321`) | `1.35 MB` | `1.5` | `3.0` |
+| `pt` | `4.31 MB` | `4.20 MB` (`19,999`) | `1.40 MB` | `2.5` | Off |
+| `nl` | `3.17 MB` | `3.17 MB` (`15,130`) | `0.76 MB` | `1.0` | `3.0` |
+| `pl` | `3.11 MB` | `2.55 MB` (`12,132`) | `2.66 MB` | `1.0` | `3.0` |
+| `sv` | `2.71 MB` | `2.78 MB` (`13,242`) | `0.46 MB` | `1.5` | `3.0` |
+| `ru` | `2.99 MB` | `1.98 MB` (`9,424`) | `4.52 MB` | `1.0` | `3.0` |
+| `uk` | `1.37 MB` | `1.35 MB` (`6,429`) | `0.48 MB` | `1.0` | `2.5` |
 
-## Verification
+## Verification summary (`v4`)
 
-Run unit tests, syntax checks, and shell checks:
+- **Parity fixture (`36` real-book rows across 12 languages):** `36/36` `EMB4` probe matches, `36/36` Stage 1 matches, `36/36` phrase matches, `0` mismatches.
+- **Host CPU latency (XNNPACK):** `7.56 ms` p50, `16.81 ms` p95, `55.6%` `L4` early-exit rate.
+- **FP32 to modular LiteRT parity:** `pearson_r_12 = 0.99676` on the 150-row `dev_gen` slice (`0.99903` with FP32 embeddings into `L0_L4_noemb_int8`).
+
+Run unit tests and syntax checks:
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -56,13 +47,16 @@ python3 -m py_compile train/*.py tool/*.py
 shellcheck tool/publish-model-pack.sh
 ```
 
-Verify a packaged release directory against its parity fixture without PyTorch:
+Verify unpacked modular `v4` release directories without PyTorch:
 
 ```sh
 python3 tool/verify-release-pack.py \
-  --assets-dir path/to/assets \
+  --base-dir path/to/base \
+  --langs-dir path/to/lang \
   --fixture path/to/parity_fixture.json \
-  --archive path/to/contauri-mwe-model-v3.tar.gz \
+  --base-archive path/to/contauri-mwe-base-v4.tar.gz \
+  --lang-archives-dir path/to/archives \
+  --version v4 \
   --check-thresholds config/thresholds.json \
   --strict-parity
 ```
