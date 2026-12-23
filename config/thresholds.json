@@ -1,6 +1,6 @@
 {
-  "schema_version": 5,
-  "model_version": "v4",
+  "schema_version": 6,
+  "model_version": "v5",
   "seq_len": 64,
   "max_words": 48,
   "max_cands": 16,

@@ -237,13 +237,31 @@ class Emb4Reader:
         self.row_bytes = self.blocks_per_row * self.block_bytes
         self.token_ids = list(struct.unpack_from(f"<{vocab_count}I", raw, token_ids_off))
 
-    def row_for_token(self, token_id: int) -> int:
+    def row_for_token_or_none(self, token_id: int) -> int | None:
         if token_id < 0:
-            return self.unk_row_idx
+            return None
         idx = bisect.bisect_left(self.token_ids, token_id)
         if idx < self.vocab_count and self.token_ids[idx] == token_id:
             return idx
-        return self.unk_row_idx
+        return None
+
+    def row_for_token(self, token_id: int) -> int:
+        hit = self.row_for_token_or_none(token_id)
+        return self.unk_row_idx if hit is None else hit
+
+    def dequantize_token_with_fallback_list(self, token_id: int, fallback: "Emb4Reader") -> list[float]:
+        hit = self.row_for_token_or_none(token_id)
+        if hit is not None:
+            return self.dequantize_row_list(hit)
+        return fallback.dequantize_token_list(token_id)
+
+    def embed_sequence_with_fallback_np(self, input_ids: list[int], fallback: "Emb4Reader"):
+        import numpy as np
+
+        out = np.empty((1, len(input_ids), self.hidden_size), dtype=np.float32)
+        for pos, tid in enumerate(input_ids):
+            out[0, pos] = np.asarray(self.dequantize_token_with_fallback_list(int(tid), fallback), dtype=np.float32)
+        return out
 
     def dequantize_row_list(self, row_idx: int) -> list[float]:
         out = [0.0] * self.hidden_size

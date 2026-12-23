@@ -8,9 +8,9 @@ on:
         required: true
         type: string
       source_tag:
-        description: Existing modular release tag providing base models, EMB4 tables, MWE1 slices, and parity_fixture.json
+        description: Existing modular release tag providing base models, emb_core, MBPE v2, delta EMB4 tables, MWE1 slices, and parity_fixture.json
         required: true
-        default: v4
+        default: v5
         type: string
       strict_parity:
         description: Fail if parity_fixture.json spans change under config/thresholds.json
@@ -75,9 +75,11 @@ jobs:
           from pathlib import Path
           version, out_path = sys.argv[1], Path(sys.argv[2])
           master = json.loads(Path("config/thresholds.json").read_text(encoding="utf-8"))
+          prev = json.loads(out_path.read_text(encoding="utf-8"))
           cfg = {
               "schema_version": int(master["schema_version"]),
               "model_version": version,
+              "compat_id": prev["compat_id"],
               "seq_len": int(master["seq_len"]),
               "max_words": int(master["max_words"]),
               "max_cands": int(master["max_cands"]),
@@ -94,6 +96,7 @@ jobs:
           tar -czf "$out/$base_out" -C "$base_dir" \
             mwe_v4_L0_L4_noemb_int8.tflite \
             mwe_v4_L4_L12_int8.tflite \
+            emb_core.bin \
             mwe_bpe.bin \
             base_config.json
 
@@ -102,15 +105,17 @@ jobs:
             ldir="$langs_dir/$lang"
             mkdir -p "$ldir"
             tar -xzf "$src/contauri-mwe-lang-${lang}-${SOURCE_TAG}.tar.gz" -C "$ldir"
-            python3 - "$lang" "$ldir/thresholds.json" <<'PY'
+            python3 - "$lang" "$ldir/thresholds.json" "$base_dir/base_config.json" <<'PY'
             import json, sys
             from pathlib import Path
-            lang, out_path = sys.argv[1], Path(sys.argv[2])
+            lang, out_path, base_cfg_path = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
             master = json.loads(Path("config/thresholds.json").read_text(encoding="utf-8"))
+            base_cfg = json.loads(base_cfg_path.read_text(encoding="utf-8"))
             lc = master["per_lang"][lang]
             out_path.write_text(json.dumps({
                 "schema_version": int(master["schema_version"]),
                 "lang": lang,
+                "compat_id": base_cfg["compat_id"],
                 "s1_th": float(lc["s1_th"]),
                 "ov_th": float(lc["ov_th"]),
                 "use_ov": bool(lc["use_ov"]),

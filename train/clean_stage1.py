@@ -11,18 +11,19 @@ Fixes four universal bugs found during the R2 real-book audit:
 
 from __future__ import annotations
 
+import argparse
 import gzip
 import json
 import sys
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
 
-V12_DIR = Path(__file__).resolve().parent
-ARTIFACTS = Path("/Users/alvechy/.gemini/antigravity/brain/8dfd0932-9d6f-4156-9cf5-fd333a67e300/scratch/mwe-local-artifacts")
-DATA_12 = ARTIFACTS / "data" / "mwe-12lang-v4"
-SRC_DIR = DATA_12 / "pruned"
-DST_DIR = DATA_12 / "pruned_v2"
+REPO_TRAIN = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO_TRAIN))
+from stage1_binary import Mwe1Reader, compile_language_slice, write_mwe1_bundle  # noqa: E402
+from stage1_matcher import BinaryStage1Matcher, FLEX_REVERSIBLE_LANGS  # noqa: E402
 
 ALL_12 = ("en", "es", "ca", "fr", "de", "it", "pt", "nl", "pl", "sv", "ru", "uk")
 ROMANCE = {"es", "ca", "fr", "it", "pt"}
@@ -69,22 +70,19 @@ KNOWN_POISON_SELF = {
 FR_AUX = {"être", "avoir"}
 FR_IRR_PP = {"fait", "eu", "été", "pu", "su", "vu", "dit", "mis", "pris", "perce", "percé"}
 
-sys.path.insert(0, str(V12_DIR))
-from matcher_12lang import Stage1Matcher12  # noqa: E402
-
-
-def gz_kb(p: Path) -> float:
-    return len(gzip.compress(p.read_bytes(), compresslevel=6)) / 1024.0
-
-
-def gold_recall(lang: str, data_dir: Path) -> tuple[float, int, int]:
+def gold_recall(lang: str, data_dir: Path, eval_dir: Path) -> tuple[float, int, int]:
     ev = GOLD_EVALS[lang]
-    p = ARTIFACTS / "data" / "eval-prelabelled" / f"{ev}.json"
+    p = eval_dir.parent / "eval-prelabelled" / f"{ev}.json"
     if not p.is_file():
-        p = ARTIFACTS / "data" / "eval" / f"{ev}.json"
+        p = eval_dir / f"{ev}.json"
     raw = json.loads(p.read_text(encoding="utf-8"))
     rows = list(raw.get("val", [])) + list(raw.get("test", []))
-    matcher = Stage1Matcher12(lang, data_dir)
+    lex = json.loads((data_dir / f"lexicon_{lang}.json").read_text(encoding="utf-8"))
+    lem = json.loads((data_dir / f"lemmas_{lang}.json").read_text(encoding="utf-8"))
+    sl = compile_language_slice(lang, lex, lem, set(), set(), FLEX_REVERSIBLE_LANGS)
+    with tempfile.NamedTemporaryFile(suffix=".bin") as tf:
+        write_mwe1_bundle(Path(tf.name), {lang: sl})
+        matcher = BinaryStage1Matcher(lang, Mwe1Reader(Path(tf.name)).slice_for(lang))
     hit = tot = 0
     for r in rows:
         td = r["tokens"]
@@ -103,15 +101,28 @@ def gold_recall(lang: str, data_dir: Path) -> tuple[float, int, int]:
     return (hit / tot * 100.0 if tot else 0.0), hit, tot
 
 
+def gz_kb(p: Path) -> float:
+    return len(gzip.compress(p.read_bytes(), compresslevel=6)) / 1024.0
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Universal Stage 1 hygiene pass")
+    parser.add_argument("--src-dir", required=True, type=Path)
+    parser.add_argument("--dst-dir", required=True, type=Path)
+    parser.add_argument("--eval-dir", type=Path)
+    parser.add_argument("--stats-out", type=Path)
+    args = parser.parse_args()
+
+    src_dir = args.src_dir
+    dst_dir = args.dst_dir
     t0 = time.perf_counter()
-    DST_DIR.mkdir(parents=True, exist_ok=True)
+    dst_dir.mkdir(parents=True, exist_ok=True)
     report: dict[str, dict] = {}
     total_gz_mb = 0.0
 
     for lang in ALL_12:
-        lex = json.loads((SRC_DIR / f"lexicon_{lang}.json").read_text(encoding="utf-8"))
-        lem = json.loads((SRC_DIR / f"lemmas_{lang}.json").read_text(encoding="utf-8"))
+        lex = json.loads((src_dir / f"lexicon_{lang}.json").read_text(encoding="utf-8"))
+        lem = json.loads((src_dir / f"lemmas_{lang}.json").read_text(encoding="utf-8"))
         rm = Counter()
 
         # Rule 1: Lemma-table poisoning fix
@@ -184,13 +195,17 @@ def main() -> int:
             "flex_frames": new_flex,
             "reflexive_frames": new_refl,
         }
-        lex_p = DST_DIR / f"lexicon_{lang}.json"
-        lem_p = DST_DIR / f"lemmas_{lang}.json"
+        lex_p = dst_dir / f"lexicon_{lang}.json"
+        lem_p = dst_dir / f"lemmas_{lang}.json"
         lex_p.write_text(json.dumps(out_lex, ensure_ascii=False), encoding="utf-8")
         lem_p.write_text(json.dumps(new_lem, ensure_ascii=False), encoding="utf-8")
 
-        r_old, h_old, t_tot = gold_recall(lang, SRC_DIR)
-        r_new, h_new, _ = gold_recall(lang, DST_DIR)
+        if args.eval_dir is not None:
+            r_old, h_old, t_tot = gold_recall(lang, src_dir, args.eval_dir)
+            r_new, h_new, _ = gold_recall(lang, dst_dir, args.eval_dir)
+        else:
+            r_old = r_new = 0.0
+            h_old = h_new = t_tot = 0
         b_gz = (gz_kb(lex_p) + gz_kb(lem_p)) / 1024.0
         total_gz_mb += b_gz
         report[lang] = {
@@ -214,8 +229,9 @@ def main() -> int:
         "total_bundle_gz_mb": round(total_gz_mb, 3),
         "langs": report,
     }
-    (DATA_12 / "stage1_stats_12lang_v2.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(f"[STAGE1 V2 DONE] total_gz={total_gz_mb:.3f} MB in {summary['elapsed_s']}s", flush=True)
+    if args.stats_out is not None:
+        args.stats_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"[STAGE1 CLEAN DONE] total_gz={total_gz_mb:.3f} MB in {summary['elapsed_s']}s", flush=True)
     return 0
 
 

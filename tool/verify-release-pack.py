@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Verify a modular v4+ UnifiedMweV4 release pack (mwe_base + per-language EMB4/MWE1 packs) without PyTorch."""
+"""Verify a modular v5+ UnifiedMweV4 release pack (mwe_base with emb_core + MBPE v2 + per-lang delta EMB4/MWE1) without PyTorch."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import struct
@@ -14,12 +15,14 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "train"))
 from emb4_binary import Emb4Reader, verify_emb4_bytes  # noqa: E402
+from mbpe_v2 import verify_mbpe_v2_bytes  # noqa: E402
 from stage1_binary import Mwe1Reader, TIER_ONEHOT_BY_CODE, TIER_TO_CODE, verify_mwe1_bytes  # noqa: E402
 from stage1_matcher import BinaryStage1Matcher, CLAUSE_BREAK_CHARS  # noqa: E402
 
 BASE_REQUIRED_FILES = (
     "mwe_v4_L0_L4_noemb_int8.tflite",
     "mwe_v4_L4_L12_int8.tflite",
+    "emb_core.bin",
     "mwe_bpe.bin",
     "base_config.json",
 )
@@ -29,14 +32,19 @@ LANG_REQUIRED_FILES = (
     "thresholds.json",
 )
 ALL_12 = ("en", "es", "ca", "fr", "de", "it", "pt", "nl", "pl", "sv", "ru", "uk")
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SEQ_LEN = 64
 MAX_WORDS = 48
 MAX_CANDS = 16
 STRUCT_FEAT_DIM = 15
 HIDDEN_SIZE = 384
-MBPE_MAGIC = b"MBPE"
-MBPE_HEADER_BYTES = 20
+
+
+def compute_compat_id(lo_model_path: Path, emb_core_path: Path) -> str:
+    h = hashlib.sha256()
+    h.update(lo_model_path.read_bytes())
+    h.update(emb_core_path.read_bytes())
+    return h.hexdigest()[:16]
 
 
 def sigmoid(x):
@@ -47,25 +55,12 @@ def sigmoid(x):
 
 def verify_mbpe_binary(path: Path) -> dict[str, int]:
     raw = path.read_bytes()
-    if len(raw) < MBPE_HEADER_BYTES or raw[:4] != MBPE_MAGIC:
+    if len(raw) < 8 or raw[:4] != b"MBPE":
         raise ValueError(f"Invalid MBPE file: {path}")
-    version, vocab_count, merge_count, pool_bytes = struct.unpack_from("<IIII", raw, 4)
-    if version != 1 or vocab_count <= 0 or merge_count < 0 or pool_bytes < 0:
-        raise ValueError(f"Invalid MBPE header: v={version} vocab={vocab_count} merges={merge_count}")
-    offsets_start = MBPE_HEADER_BYTES + pool_bytes
-    merges_start = offsets_start + (vocab_count + 1) * 4
-    expected_size = merges_start + merge_count * 12
-    if len(raw) < expected_size:
-        raise ValueError(f"Truncated MBPE payload: {len(raw)} < {expected_size}")
-    prev = struct.unpack_from("<I", raw, offsets_start)[0]
-    if prev > pool_bytes:
-        raise ValueError(f"Invalid MBPE initial offset: {prev}")
-    for tid in range(vocab_count):
-        nxt = struct.unpack_from("<I", raw, offsets_start + (tid + 1) * 4)[0]
-        if nxt < prev or nxt > pool_bytes:
-            raise ValueError(f"Invalid MBPE offset at {tid}: {prev}..{nxt}")
-        prev = nxt
-    return {"bytes": len(raw), "vocabCount": vocab_count, "mergeCount": merge_count}
+    version = struct.unpack_from("<I", raw, 4)[0]
+    if version == 2:
+        return verify_mbpe_v2_bytes(raw)
+    raise ValueError(f"Expected MBPE v2, got version {version}: {path}")
 
 
 def decode_fixed_phrases(
@@ -261,16 +256,17 @@ def main() -> int:
     import numpy as np
     from ai_edge_litert.interpreter import Interpreter
 
-    parser = argparse.ArgumentParser(description="Verify modular UnifiedMweV4 LiteRT + EMB4 + MWE1 release packs")
+    parser = argparse.ArgumentParser(description="Verify modular UnifiedMweV4 v5+ LiteRT + core/delta EMB4 + MBPE v2 + MWE1 packs")
     parser.add_argument("--base-dir", required=True, type=Path)
     parser.add_argument("--langs-dir", required=True, type=Path)
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--base-archive", type=Path)
     parser.add_argument("--lang-archives-dir", type=Path)
-    parser.add_argument("--version", default="v4")
-    parser.add_argument("--max-base-mb", type=float, default=30.0)
-    parser.add_argument("--max-lang-mb", type=float, default=8.5)
+    parser.add_argument("--version", default="v5")
+    parser.add_argument("--max-base-mb", type=float, default=32.0)
+    parser.add_argument("--max-lang-mb", type=float, default=7.0)
     parser.add_argument("--check-thresholds", type=Path)
+    parser.add_argument("--eval-report", type=Path)
     parser.add_argument("--strict-parity", action="store_true")
     parser.add_argument("--max-mismatches", type=int, default=0)
     parser.add_argument("--write-metrics", type=Path)
@@ -293,6 +289,18 @@ def main() -> int:
     if base_cfg.get("hidden_size") != HIDDEN_SIZE:
         raise ValueError(f"Expected hidden_size {HIDDEN_SIZE}, got {base_cfg.get('hidden_size')}")
 
+    lo_path = args.base_dir / "mwe_v4_L0_L4_noemb_int8.tflite"
+    core_emb_path = args.base_dir / "emb_core.bin"
+    expected_compat = compute_compat_id(lo_path, core_emb_path)
+    if base_cfg.get("compat_id") != expected_compat:
+        raise ValueError(f"base_config.json compat_id mismatch: {base_cfg.get('compat_id')} != {expected_compat}")
+
+    core_emb_raw = core_emb_path.read_bytes()
+    core_emb_info = verify_emb4_bytes(core_emb_raw)
+    if core_emb_info["hiddenSize"] != HIDDEN_SIZE:
+        raise ValueError(f"emb_core.bin hiddenSize {core_emb_info['hiddenSize']} != {HIDDEN_SIZE}")
+    core_emb = Emb4Reader(core_emb_raw)
+
     mbpe_info = verify_mbpe_binary(args.base_dir / "mwe_bpe.bin")
 
     expected_thresh = json.loads(args.check_thresholds.read_text(encoding="utf-8")) if args.check_thresholds else None
@@ -300,6 +308,8 @@ def main() -> int:
         for k in ("schema_version", "seq_len", "max_words", "max_cands", "struct_feat_dim", "hidden_size", "early_exit_tau", "early_exit_ov_max"):
             if base_cfg.get(k) != expected_thresh.get(k):
                 raise ValueError(f"base_config.json mismatch on {k}: {base_cfg.get(k)} != {expected_thresh.get(k)}")
+
+    eval_report = json.loads(args.eval_report.read_text(encoding="utf-8")) if args.eval_report and args.eval_report.is_file() else None
 
     emb_readers: dict[str, Emb4Reader] = {}
     matchers: dict[str, BinaryStage1Matcher] = {}
@@ -322,6 +332,8 @@ def main() -> int:
         l_cfg = json.loads((ldir / "thresholds.json").read_text(encoding="utf-8"))
         if l_cfg.get("schema_version") != SCHEMA_VERSION or l_cfg.get("lang") != lang:
             raise ValueError(f"Invalid thresholds.json for {lang}: {l_cfg}")
+        if l_cfg.get("compat_id") != expected_compat:
+            raise ValueError(f"{lang} compat_id mismatch: {l_cfg.get('compat_id')} != {expected_compat}")
         if expected_thresh is not None:
             exp_l = expected_thresh["per_lang"][lang]
             for k in ("s1_th", "ov_th", "use_ov"):
@@ -342,14 +354,26 @@ def main() -> int:
         reader = Mwe1Reader(s1_path)
         matchers[lang] = BinaryStage1Matcher(lang, reader.slice_for(lang))
 
-        lang_metrics[lang] = {
+        entry = {
             "archiveMb": round(l_archive_mb, 2) if l_archive_mb is not None else None,
-            "embRawMb": round(len(emb_raw) / (1024 * 1024), 2),
-            "embVocab": emb_info["vocabCount"],
+            "embDeltaRawMb": round(len(emb_raw) / (1024 * 1024), 2),
+            "embDeltaVocab": emb_info["vocabCount"],
             "stage1RawMb": round(s1_path.stat().st_size / (1024 * 1024), 2),
         }
+        if eval_report and lang in eval_report.get("langs", {}):
+            er_l = eval_report["langs"][lang]
+            entry["extraOovPct"] = er_l.get("extraOovPct")
+        if eval_report:
+            gold_for_lang = {
+                k: v.get("modular_v4")
+                for k, v in eval_report.get("gold_modeB", {}).items()
+                if v.get("lang") == lang
+            }
+            if gold_for_lang:
+                entry["gold"] = gold_for_lang
+        lang_metrics[lang] = entry
 
-    lo = Interpreter(model_path=str(args.base_dir / "mwe_v4_L0_L4_noemb_int8.tflite"))
+    lo = Interpreter(model_path=str(lo_path))
     hi = Interpreter(model_path=str(args.base_dir / "mwe_v4_L4_L12_int8.tflite"))
     lo.allocate_tensors()
     hi.allocate_tensors()
@@ -362,8 +386,10 @@ def main() -> int:
     emb_matches = 0
     s1_matches = 0
     phrase_matches = 0
-    exited = 0
-    lats = []
+    neural_rows = 0
+    skipped_rows = 0
+    neural_exited = 0
+    neural_lats = []
     mismatches = []
 
     for row in rows:
@@ -375,7 +401,7 @@ def main() -> int:
         probe_vals = row.get("emb_probe_values", [])
         row_emb_ok = len(probe_ids) == len(probe_vals)
         for tid, exp_head in zip(probe_ids, probe_vals):
-            got = emb_reader.dequantize_token_list(int(tid))[: len(exp_head)]
+            got = emb_reader.dequantize_token_with_fallback_list(int(tid), core_emb)[: len(exp_head)]
             if max((abs(g - float(e)) for g, e in zip(got, exp_head)), default=0.0) > 1e-5:
                 row_emb_ok = False
                 break
@@ -394,13 +420,14 @@ def main() -> int:
             mismatches.append({"kind": "stage1", "lang": lang, "expected": exp_s1, "actual": got_s1, "text": row["text"]})
 
         tens, vh = encode_tensors(row, s1_hits)
-        if not vh and not cfg["use_ov"]:
+        has_active = any(not h["is_blocked"] for h in vh)
+        if not has_active and not cfg["use_ov"]:
             got_phrases: list[list[int]] = []
-            exited += 1
-            lats.append(0.0)
+            skipped_rows += 1
         else:
+            neural_rows += 1
             t0 = time.perf_counter()
-            embeds = emb_reader.embed_sequence_np(tens[0][0].tolist())
+            embeds = emb_reader.embed_sequence_with_fallback_np(tens[0][0].tolist(), core_emb)
             for idx, arr in zip(lo_in, [embeds] + tens[1:]):
                 lo.set_tensor(idx, arr)
             lo.invoke()
@@ -418,7 +445,7 @@ def main() -> int:
                 (not cfg["use_ov"]) or ((max(non_s1) if non_s1 else 0.0) < ov_max)
             )
             if do_exit:
-                exited += 1
+                neural_exited += 1
                 tok_use, pair_use, cand_use = t4, p4, c4
             else:
                 for idx, arr in zip(hi_in, [h4] + tens[1:]):
@@ -427,7 +454,7 @@ def main() -> int:
                 tok_use = np.asarray(hi.get_tensor(hi_out["tok"]))
                 pair_use = np.asarray(hi.get_tensor(hi_out["pair"]))
                 cand_use = np.asarray(hi.get_tensor(hi_out["cand"]))
-            lats.append((time.perf_counter() - t0) * 1000.0)
+            neural_lats.append((time.perf_counter() - t0) * 1000.0)
 
             pool = []
             s1_keys = set()
@@ -458,25 +485,30 @@ def main() -> int:
         else:
             mismatches.append({"kind": "phrases", "lang": lang, "expected": exp_phrases, "actual": got_phrases, "text": row["text"]})
 
-    ls = sorted(lats)
+    ls = sorted(neural_lats)
     p50 = ls[len(ls) // 2] if ls else 0.0
     p95 = ls[min(len(ls) - 1, math.ceil(0.95 * len(ls)) - 1)] if ls else 0.0
     metrics = {
         "schemaVersion": SCHEMA_VERSION,
         "version": args.version,
+        "compatId": expected_compat,
         "totalRows": len(rows),
+        "neuralRows": neural_rows,
+        "skippedRows": skipped_rows,
         "embMatches": emb_matches,
         "stage1Matches": s1_matches,
         "phraseMatches": phrase_matches,
         "mismatchCount": len(mismatches),
-        "earlyExitPct": round(exited / max(1, len(rows)) * 100.0, 1),
+        "neuralEarlyExitPct": round(neural_exited / max(1, neural_rows) * 100.0, 1),
         "baseArchiveMb": round(base_archive_mb, 2) if base_archive_mb is not None else None,
-        "loNoEmbRawMb": round((args.base_dir / "mwe_v4_L0_L4_noemb_int8.tflite").stat().st_size / (1024 * 1024), 2),
+        "loNoEmbRawMb": round(lo_path.stat().st_size / (1024 * 1024), 2),
         "hiRawMb": round((args.base_dir / "mwe_v4_L4_L12_int8.tflite").stat().st_size / (1024 * 1024), 2),
+        "embCoreRawMb": round(len(core_emb_raw) / (1024 * 1024), 2),
+        "embCoreVocab": core_emb_info["vocabCount"],
         "mbpe": mbpe_info,
         "languages": lang_metrics,
-        "sentenceP50Ms": round(p50, 2),
-        "sentenceP95Ms": round(p95, 2),
+        "neuralP50Ms": round(p50, 2),
+        "neuralP95Ms": round(p95, 2),
         "mismatches": mismatches,
     }
     print(json.dumps(metrics, indent=2))

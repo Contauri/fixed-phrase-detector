@@ -33,6 +33,7 @@ sys.path.insert(0, str(REPO_ROOT / "tool"))
 
 from emb4_binary import Emb4Reader, compile_emb4_bytes, verify_emb4_bytes  # noqa: E402
 from mbpe_tokenizer import StandaloneMbpeTokenizer  # noqa: E402
+from mbpe_v2 import compile_mbpe_v2_bytes, verify_mbpe_v2_bytes  # noqa: E402
 from model_v4 import (  # noqa: E402
     MAX_CANDS,
     MAX_WORDS,
@@ -80,13 +81,14 @@ def gz_bytes(path: Path) -> int:
 def load_mbpe_vocab_strings(bpe_path: Path) -> list[str]:
     raw = bpe_path.read_bytes()
     magic, version, vocab_count, _merge_count, pool_bytes = struct.unpack_from("<4sIIII", raw, 0)
-    assert magic == b"MBPE" and version == 1
-    offsets_start = 20 + pool_bytes
+    assert magic == b"MBPE" and version in (1, 2), f"Unsupported MBPE: {magic} v{version}"
+    hdr = 20 if version == 1 else 24
+    offsets_start = hdr + pool_bytes
     out: list[str] = []
     prev = struct.unpack_from("<I", raw, offsets_start)[0]
     for tid in range(vocab_count):
         nxt = struct.unpack_from("<I", raw, offsets_start + (tid + 1) * 4)[0]
-        out.append(raw[20 + prev : 20 + nxt].decode("utf-8", errors="ignore"))
+        out.append(raw[hdr + prev : hdr + nxt].decode("utf-8", errors="ignore"))
         prev = nxt
     return out
 
@@ -267,9 +269,9 @@ def export_l0_l4_noemb(core: UnifiedMweV4, out_dir: Path, force: bool = False) -
     return fp32_path, int8_path
 
 
-def run_modular_sentence(lo, hi, lo_in, lo_out, hi_in, hi_out, emb_reader: Emb4Reader, tens: list) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
+def run_modular_sentence(lo, hi, lo_in, lo_out, hi_in, hi_out, emb_reader: Emb4Reader, core_emb: Emb4Reader, tens: list) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
     ids_list = tens[0][0].tolist()
-    embeds = emb_reader.embed_sequence_np(ids_list)
+    embeds = emb_reader.embed_sequence_with_fallback_np(ids_list, core_emb)
     lo_tens = [embeds] + tens[1:]
     t0 = time.perf_counter()
     for idx, arr in zip(lo_in, lo_tens):
@@ -346,28 +348,20 @@ def main() -> int:
 
     _, lo_int8_work = export_l0_l4_noemb(core, work_dir, force=args.force_export)
 
-    # Stage base assets.
+    # Stage base assets (compile MBPE v2 if v1 was provided).
     lo_dst = base_dir / "mwe_v4_L0_L4_noemb_int8.tflite"
     hi_dst = base_dir / "mwe_v4_L4_L12_int8.tflite"
     bpe_dst = base_dir / "mwe_bpe.bin"
     shutil.copy2(lo_int8_work, lo_dst)
     shutil.copy2(args.hi_model, hi_dst)
-    shutil.copy2(args.bpe_bin, bpe_dst)
+    raw_bpe = args.bpe_bin.read_bytes()
+    bpe_ver = struct.unpack_from("<I", raw_bpe, 4)[0]
+    if bpe_ver == 1:
+        raw_bpe = compile_mbpe_v2_bytes(raw_bpe)
+    verify_mbpe_v2_bytes(raw_bpe)
+    bpe_dst.write_bytes(raw_bpe)
 
     v3_thresh = json.loads(args.v3_thresholds.read_text(encoding="utf-8"))
-    base_cfg = {
-        "schema_version": 5,
-        "model_version": "v4",
-        "seq_len": int(v3_thresh["seq_len"]),
-        "max_words": int(v3_thresh["max_words"]),
-        "max_cands": int(v3_thresh["max_cands"]),
-        "struct_feat_dim": int(v3_thresh["struct_feat_dim"]),
-        "hidden_size": int(core.hidden_size),
-        "early_exit_tau": float(v3_thresh["early_exit_tau"]),
-        "early_exit_ov_max": float(v3_thresh["early_exit_ov_max"]),
-        "languages": list(ALL_12),
-    }
-    (base_dir / "base_config.json").write_text(json.dumps(base_cfg, indent=2) + "\n", encoding="utf-8")
 
     # Gather training vocabulary per language (strictly no dev/eval/gold sentences).
     print("Scanning train JSONL for per-language vocabularies...", flush=True)
@@ -386,6 +380,49 @@ def main() -> int:
     emb_weights_np = core.emb_table.weight.detach().float().cpu().numpy()
     orig_to_pruned_np = ckpt["state_dict"]["orig_to_pruned"].cpu().numpy()
 
+    # Pass 1: collect full per-language token sets and compute shared core (>= 6 langs + 0..999 + UNK).
+    print("Computing per-language vocabularies and shared emb_core.bin...", flush=True)
+    lang_full_tids: dict[str, list[int]] = {}
+    freq_across_langs: dict[int, int] = {}
+    for lang in ALL_12:
+        tids = collect_lang_vocab_ids(
+            lang, keep_set, tok, mbpe_strings, train_words_by_lang, args.pruned_dir, unk_id
+        )
+        lang_full_tids[lang] = tids
+        for tid in tids:
+            freq_across_langs[tid] = freq_across_langs.get(tid, 0) + 1
+
+    core_id_set = {tid for tid, c in freq_across_langs.items() if c >= 6}
+    for tid in range(1000):
+        if tid in keep_set:
+            core_id_set.add(tid)
+    core_id_set.add(unk_id)
+    core_tids = sorted(core_id_set)
+    core_pruned_rows = orig_to_pruned_np[np.asarray(core_tids, dtype=np.int64)]
+    core_emb_raw = compile_emb4_bytes(core_tids, emb_weights_np[core_pruned_rows], unk_token_id=unk_id, block_size=32)
+    core_emb_info = verify_emb4_bytes(core_emb_raw)
+    core_emb_path = base_dir / "emb_core.bin"
+    core_emb_path.write_bytes(core_emb_raw)
+    core_emb_reader = Emb4Reader(core_emb_raw)
+
+    compat_id = verify_mod.compute_compat_id(lo_dst, core_emb_path)
+    base_cfg = {
+        "schema_version": 6,
+        "model_version": "v5",
+        "compat_id": compat_id,
+        "seq_len": int(v3_thresh["seq_len"]),
+        "max_words": int(v3_thresh["max_words"]),
+        "max_cands": int(v3_thresh["max_cands"]),
+        "struct_feat_dim": int(v3_thresh["struct_feat_dim"]),
+        "hidden_size": int(core.hidden_size),
+        "early_exit_tau": float(v3_thresh["early_exit_tau"]),
+        "early_exit_ov_max": float(v3_thresh["early_exit_ov_max"]),
+        "languages": list(ALL_12),
+    }
+    (base_dir / "base_config.json").write_text(json.dumps(base_cfg, indent=2) + "\n", encoding="utf-8")
+    core_gz_mb = gz_bytes(core_emb_path) / (1024 * 1024)
+    print(f"  emb_core.bin: vocab={core_emb_info['vocabCount']} | raw={len(core_emb_raw)/(1024*1024):.2f} MB | gz={core_gz_mb:.2f} MB | compat_id={compat_id}", flush=True)
+
     fp_bl = json.loads(args.fastpath_blocklist.read_text(encoding="utf-8"))
     aa_b = {k: {x.lower() for x in v} for k, v in fp_bl.get("aa_b", {}).items()}
     bl_active = {k: {x.lower() for x in v} for k, v in fp_bl.get("bl_active", {}).items()}
@@ -393,22 +430,29 @@ def main() -> int:
     emb_readers: dict[str, Emb4Reader] = {}
     matchers: dict[str, BinaryStage1Matcher] = {}
     lang_stats: dict[str, dict] = {}
-    print("\nBuilding 12 per-language packs (emb.bin + stage1.bin + thresholds.json):", flush=True)
+    print("\nBuilding 12 delta language packs (delta emb.bin + stage1.bin + thresholds.json):", flush=True)
     for lang in ALL_12:
         ldir = langs_dir / lang
         ldir.mkdir(parents=True, exist_ok=True)
 
-        lang_tids = collect_lang_vocab_ids(
-            lang, keep_set, tok, mbpe_strings, train_words_by_lang, args.pruned_dir, unk_id
-        )
+        lang_tids = lang_full_tids[lang]
         lang_id_set = set(lang_tids)
-        pruned_rows = orig_to_pruned_np[np.asarray(lang_tids, dtype=np.int64)]
-        sub_weights = emb_weights_np[pruned_rows]
-        emb_raw = compile_emb4_bytes(lang_tids, sub_weights, unk_token_id=unk_id, block_size=32)
+        delta_tids = sorted((lang_id_set - core_id_set) | {unk_id})
+        pruned_rows = orig_to_pruned_np[np.asarray(delta_tids, dtype=np.int64)]
+        emb_raw = compile_emb4_bytes(delta_tids, emb_weights_np[pruned_rows], unk_token_id=unk_id, block_size=32)
         emb_info = verify_emb4_bytes(emb_raw)
         emb_path = ldir / "emb.bin"
         emb_path.write_bytes(emb_raw)
-        emb_readers[lang] = Emb4Reader(emb_raw)
+        delta_reader = Emb4Reader(emb_raw)
+        emb_readers[lang] = delta_reader
+
+        # Verify bit-exact 0.0 diff vs single-table EMB4 on sampled core & delta tokens.
+        full_rows = orig_to_pruned_np[np.asarray(lang_tids, dtype=np.int64)]
+        single_reader = Emb4Reader(compile_emb4_bytes(lang_tids, emb_weights_np[full_rows], unk_token_id=unk_id, block_size=32))
+        for probe_tid in lang_tids[:200] + lang_tids[-200:] + [999999]:
+            v_single = single_reader.dequantize_token_list(probe_tid)
+            v_split = delta_reader.dequantize_token_with_fallback_list(probe_tid, core_emb_reader)
+            assert v_single == v_split, f"Core+delta mismatch on {lang} tid={probe_tid}"
 
         lex = json.loads((args.pruned_dir / f"lexicon_{lang}.json").read_text(encoding="utf-8"))
         lem = json.loads((args.pruned_dir / f"lemmas_{lang}.json").read_text(encoding="utf-8"))
@@ -427,8 +471,9 @@ def main() -> int:
 
         lc = v3_thresh["per_lang"][lang]
         l_thresh = {
-            "schema_version": 5,
+            "schema_version": 6,
             "lang": lang,
+            "compat_id": compat_id,
             "s1_th": float(lc["s1_th"]),
             "ov_th": float(lc["ov_th"]),
             "use_ov": bool(lc["use_ov"]),
@@ -441,6 +486,7 @@ def main() -> int:
         s_gz = gz_bytes(s1_path)
         t_gz = gz_bytes(th_path)
         lang_stats[lang] = {
+            "vocabFull": len(lang_tids),
             "vocabCount": emb_info["vocabCount"],
             "embRawMb": round(len(emb_raw) / (1024 * 1024), 2),
             "embGzMb": round(e_gz / (1024 * 1024), 2),
@@ -453,7 +499,7 @@ def main() -> int:
         }
         st = lang_stats[lang]
         print(
-            f"  {lang}: vocab={st['vocabCount']:5d} | emb={st['embRawMb']:.2f}/{st['embGzMb']:.2f} MB | "
+            f"  {lang}: delta_vocab={st['vocabCount']:5d}/{st['vocabFull']:5d} | emb={st['embRawMb']:.2f}/{st['embGzMb']:.2f} MB | "
             f"s1={st['stage1RawMb']:.2f}/{st['stage1GzMb']:.2f} MB | total_gz={st['packGzMb']:.2f} MB | "
             f"extra_oov={st['extraOovPct']:.3f}% ({extra_oov}/{tot_tok})",
             flush=True,
@@ -472,8 +518,10 @@ def main() -> int:
             "hiGzMb": round(gz_bytes(hi_dst) / (1024 * 1024), 2),
             "bpeRawMb": round(bpe_dst.stat().st_size / (1024 * 1024), 2),
             "bpeGzMb": round(gz_bytes(bpe_dst) / (1024 * 1024), 2),
+            "embCoreRawMb": round(core_emb_path.stat().st_size / (1024 * 1024), 2),
+            "embCoreGzMb": round(core_gz_mb, 2),
         }
-        base_gz["totalBaseGzMb"] = round(base_gz["loNoEmbGzMb"] + base_gz["hiGzMb"] + base_gz["bpeGzMb"], 2)
+        base_gz["totalBaseGzMb"] = round(base_gz["loNoEmbGzMb"] + base_gz["hiGzMb"] + base_gz["bpeGzMb"] + base_gz["embCoreGzMb"], 2)
         report = {"base": base_gz, "langs": lang_stats}
         (args.out_dir / "modular_eval_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"Base pack gz total: {base_gz['totalBaseGzMb']:.2f} MB (lo={base_gz['loNoEmbGzMb']:.2f}, hi={base_gz['hiGzMb']:.2f}, bpe={base_gz['bpeGzMb']:.2f})")
@@ -529,7 +577,7 @@ def main() -> int:
             fp_c4.extend(out["cand_4"][0, : len(vh)].tolist())
 
             _h4, _t4, _p4, c4, _t12, _p12, c12, dt_lo, dt_hi = run_modular_sentence(
-                lo, hi, lo_in, lo_out, hi_in, hi_out, emb_readers[lg], tens
+                lo, hi, lo_in, lo_out, hi_in, hi_out, emb_readers[lg], core_emb_reader, tens
             )
             q_c4.extend(c4[0, : len(vh)].tolist())
             q_c12.extend(c12[0, : len(vh)].tolist())
@@ -591,7 +639,7 @@ def main() -> int:
             }
             tens, vh = verify_mod.encode_tensors(row_tmp, s1_hits)
             _h4, _t4, _p4, _c4, t12, p12, c12, _, _ = run_modular_sentence(
-                lo, hi, lo_in, lo_out, hi_in, hi_out, emb_readers[lang], tens
+                lo, hi, lo_in, lo_out, hi_in, hi_out, emb_readers[lang], core_emb_reader, tens
             )
             pool = []
             s1_keys = set()
@@ -634,8 +682,13 @@ def main() -> int:
         "hiGzMb": round(gz_bytes(hi_dst) / (1024 * 1024), 2),
         "bpeRawMb": round(bpe_dst.stat().st_size / (1024 * 1024), 2),
         "bpeGzMb": round(gz_bytes(bpe_dst) / (1024 * 1024), 2),
+        "embCoreRawMb": round(core_emb_path.stat().st_size / (1024 * 1024), 2),
+        "embCoreGzMb": round(core_gz_mb, 2),
     }
-    base_gz["totalBaseGzMb"] = round(base_gz["loNoEmbGzMb"] + base_gz["hiGzMb"] + base_gz["bpeGzMb"], 2)
+    base_gz["totalBaseGzMb"] = round(
+        base_gz["loNoEmbGzMb"] + base_gz["hiGzMb"] + base_gz["bpeGzMb"] + base_gz["embCoreGzMb"],
+        2,
+    )
 
     report = {
         "base": base_gz,

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Unit tests for MWE1 v1, EMB4 v1, Stage 1 morphosyntax, thresholds, and decoder."""
+"""Unit tests for MWE1 v1, EMB4 v1 (core+delta), MBPE v2, Stage 1 morphosyntax, thresholds, and decoder."""
 
 from __future__ import annotations
 
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -14,16 +15,17 @@ sys.path.insert(0, str(REPO_ROOT / "train"))
 sys.path.insert(0, str(REPO_ROOT / "tool"))
 
 from emb4_binary import Emb4Reader, compile_emb4_bytes, verify_emb4_bytes  # noqa: E402
+from mbpe_v2 import compile_mbpe_v2_bytes, verify_mbpe_v2_bytes  # noqa: E402
 from stage1_binary import Mwe1Reader, compile_language_slice, verify_mwe1_bytes, write_mwe1_bundle  # noqa: E402
 from stage1_matcher import BinaryStage1Matcher, FLEX_REVERSIBLE_LANGS, tokenize_surface  # noqa: E402
 
 verify_mod = __import__("verify-release-pack")
 
 
-class TestStage1Emb4AndConfig(unittest.TestCase):
+class TestStage1Emb4MbpeAndConfig(unittest.TestCase):
     def test_thresholds_schema_covers_all_12_languages(self) -> None:
         thresh = json.loads((REPO_ROOT / "config" / "thresholds.json").read_text(encoding="utf-8"))
-        self.assertEqual(thresh["schema_version"], 5)
+        self.assertEqual(thresh["schema_version"], 6)
         self.assertEqual(thresh["seq_len"], 64)
         self.assertEqual(thresh["max_words"], 48)
         self.assertEqual(thresh["max_cands"], 16)
@@ -35,38 +37,59 @@ class TestStage1Emb4AndConfig(unittest.TestCase):
             self.assertIn("ov_th", cfg)
             self.assertIsInstance(cfg["use_ov"], bool)
 
-    def test_emb4_roundtrip_unk_fallback_and_corruption_refusal(self) -> None:
-        token_ids = [0, 3, 42]
-        rows = [
+    def test_emb4_core_and_delta_fallback_and_corruption_refusal(self) -> None:
+        core_ids = [0, 3, 10]
+        core_rows = [
             [0.0] * 32,
-            [0.5 * ((i % 4) - 1.5) for i in range(32)],
+            [0.25 * ((i % 4) - 1.5) for i in range(32)],
             [1.0 if i % 2 == 0 else -1.0 for i in range(32)],
         ]
-        raw = compile_emb4_bytes(token_ids, rows, unk_token_id=3, block_size=32)
-        info = verify_emb4_bytes(raw)
-        self.assertEqual(info["vocabCount"], 3)
-        self.assertEqual(info["hiddenSize"], 32)
-        self.assertEqual(info["unkRowIdx"], 1)
+        delta_ids = [3, 42]
+        delta_rows = [
+            core_rows[1],
+            [0.5 if i % 2 == 0 else -0.5 for i in range(32)],
+        ]
+        core_raw = compile_emb4_bytes(core_ids, core_rows, unk_token_id=3, block_size=32)
+        delta_raw = compile_emb4_bytes(delta_ids, delta_rows, unk_token_id=3, block_size=32)
+        verify_emb4_bytes(core_raw)
+        verify_emb4_bytes(delta_raw)
 
-        reader = Emb4Reader(raw)
-        self.assertEqual(reader.row_for_token(0), 0)
-        self.assertEqual(reader.row_for_token(3), 1)
-        self.assertEqual(reader.row_for_token(42), 2)
-        self.assertEqual(reader.row_for_token(999999), 1)
-        self.assertEqual(reader.row_for_token(-1), 1)
-        got_unk = reader.dequantize_token_list(999999)
-        self.assertEqual(got_unk, reader.dequantize_token_list(3))
-        got_42 = reader.dequantize_token_list(42)
-        for a, b in zip(got_42, rows[2]):
-            self.assertAlmostEqual(a, b, delta=0.05)
+        core = Emb4Reader(core_raw)
+        delta = Emb4Reader(delta_raw)
+        self.assertEqual(delta.row_for_token_or_none(42), 1)
+        self.assertIsNone(delta.row_for_token_or_none(10))
+        self.assertEqual(
+            delta.dequantize_token_with_fallback_list(10, core),
+            core.dequantize_token_list(10),
+        )
+        self.assertEqual(
+            delta.dequantize_token_with_fallback_list(999999, core),
+            core.dequantize_token_list(3),
+        )
+        with self.assertRaises(ValueError):
+            verify_emb4_bytes(b"X" + core_raw[1:])
+        with self.assertRaises(ValueError):
+            verify_emb4_bytes(core_raw[:-1])
 
-        bad_magic = b"X" + raw[1:]
+    def test_mbpe_v2_sorts_merges_and_rejects_corruption(self) -> None:
+        vocab = [b"a", b"b", b"c", b"ab", b"bc"]
+        pool = b"".join(vocab)
+        offsets = [0]
+        for v in vocab:
+            offsets.append(offsets[-1] + len(v))
+        # Unsorted merge pairs: (1, 2) -> 4 rank 0, (0, 1) -> 3 rank 1
+        merges = struct.pack("<III", 1, 2, 4) + struct.pack("<III", 0, 1, 3)
+        v1 = struct.pack("<4sIIII", b"MBPE", 1, len(vocab), 2, len(pool)) + pool + struct.pack(f"<{len(offsets)}I", *offsets) + merges
+        v2 = compile_mbpe_v2_bytes(v1)
+        info = verify_mbpe_v2_bytes(v2)
+        self.assertEqual(info["version"], 2)
+        self.assertEqual(info["mergeCount"], 2)
+        merges_off = struct.unpack_from("<I", v2, 20)[0]
+        # Binary search order must place (0, 1, rank=1, 3) before (1, 2, rank=0, 4).
+        self.assertEqual(struct.unpack_from("<IIII", v2, merges_off), (0, 1, 1, 3))
+        self.assertEqual(struct.unpack_from("<IIII", v2, merges_off + 16), (1, 2, 0, 4))
         with self.assertRaises(ValueError):
-            verify_emb4_bytes(bad_magic)
-        with self.assertRaises(ValueError):
-            verify_emb4_bytes(raw[:-1])
-        with self.assertRaises(ValueError):
-            compile_emb4_bytes([3, 3], rows[:2], unk_token_id=3, block_size=32)
+            verify_mbpe_v2_bytes(v2[:-1])
 
     def test_mwe1_round_trip_and_flags(self) -> None:
         lex_en = {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure Python MBPE v1 tokenizer loaded directly from mwe_bpe.bin."""
+"""Pure Python MBPE v1 / v2 tokenizer loaded directly from mwe_bpe.bin."""
 
 from __future__ import annotations
 
@@ -16,28 +16,52 @@ UNK_ID = 3
 
 
 class StandaloneMbpeTokenizer:
-    """Pure Python MBPE v1 tokenizer loaded directly from mwe_bpe.bin."""
+    """Pure Python MBPE v1 or v2 tokenizer loaded directly from mwe_bpe.bin."""
 
     def __init__(self, path: Path) -> None:
         raw = path.read_bytes()
-        magic, version, vocab_count, merge_count, pool_bytes = struct.unpack_from("<4sIIII", raw, 0)
-        assert magic == b"MBPE" and version == 1
-        offsets_start = 20 + pool_bytes
-        merges_start = offsets_start + (vocab_count + 1) * 4
+        magic = raw[:4]
+        version = struct.unpack_from("<I", raw, 4)[0]
+        assert magic == b"MBPE" and version in (1, 2), f"Unsupported MBPE magic={magic!r} version={version}"
+        self.version = version
+        self.raw = raw
+        if version == 1:
+            _, _, vocab_count, merge_count, pool_bytes = struct.unpack_from("<4sIIII", raw, 0)
+            pool_start = 20
+            offsets_start = pool_start + pool_bytes
+            merges_start = offsets_start + (vocab_count + 1) * 4
+            self.merges: dict[tuple[int, int], tuple[int, int]] = {}
+            for rank in range(merge_count):
+                l_id, r_id, m_id = struct.unpack_from("<III", raw, merges_start + rank * 12)
+                self.merges[(l_id, r_id)] = (rank, m_id)
+            self.merge_count = 0
+            self.merges_off = 0
+        else:
+            _, _, vocab_count, merge_count, pool_bytes, merges_off = struct.unpack_from("<4sIIIII", raw, 0)
+            pool_start = 24
+            offsets_start = pool_start + pool_bytes
+            self.merges = {}
+            for i in range(merge_count):
+                l_id, r_id, rank, m_id = struct.unpack_from("<IIII", raw, merges_off + i * 16)
+                self.merges[(l_id, r_id)] = (rank, m_id)
+            self.merge_count = merge_count
+            self.merges_off = merges_off
+
         self.vocab: dict[str, int] = {}
         prev = struct.unpack_from("<I", raw, offsets_start)[0]
         for tid in range(vocab_count):
             nxt = struct.unpack_from("<I", raw, offsets_start + (tid + 1) * 4)[0]
-            if nxt - prev <= 4 or (nxt - prev == 6 and raw[20 + prev : 20 + prev + 3] == b"<0x"):
-                s = raw[20 + prev : 20 + nxt].decode("utf-8", errors="ignore")
+            if nxt - prev <= 4 or (nxt - prev == 6 and raw[pool_start + prev : pool_start + prev + 3] == b"<0x"):
+                s = raw[pool_start + prev : pool_start + nxt].decode("utf-8", errors="ignore")
                 self.vocab[s] = tid
             prev = nxt
-        self.merges: dict[tuple[int, int], tuple[int, int]] = {}
-        for rank in range(merge_count):
-            l_id, r_id, m_id = struct.unpack_from("<III", raw, merges_start + rank * 12)
-            self.merges[(l_id, r_id)] = (rank, m_id)
         self.byte_ids = [self.vocab.get(f"<0x{b:02X}>", UNK_ID) for b in range(256)]
+        if self.byte_ids[0x09] == UNK_ID and "\t" in self.vocab:
+            self.byte_ids[0x09] = self.vocab["\t"]
         self.cache: dict[str, list[int]] = {}
+
+    def _lookup_merge(self, left_id: int, right_id: int) -> tuple[int, int] | None:
+        return self.merges.get((left_id, right_id))
 
     def _encode_piece(self, piece: str) -> list[int]:
         cached = self.cache.get(piece)
@@ -56,7 +80,7 @@ class StandaloneMbpeTokenizer:
             best_pair = None
             best_merged = 0
             for i in range(len(ids) - 1):
-                hit = self.merges.get((ids[i], ids[i + 1]))
+                hit = self._lookup_merge(ids[i], ids[i + 1])
                 if hit is not None and (best_rank is None or hit[0] < best_rank):
                     best_rank, best_merged = hit
                     best_pair = (ids[i], ids[i + 1])
