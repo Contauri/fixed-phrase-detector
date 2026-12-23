@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a modular v6+ release (mwe_base with emb_core + MBPE v3, 12 delta language packs, 44-row parity_fixture.json, metrics.json, SHA256SUMS.txt)."""
+"""Package a modular v6+ release (mwe_base with emb_core + MBPE v3, 12 delta language packs, 46-row parity_fixture.json, metrics.json, SHA256SUMS.txt)."""
 
 from __future__ import annotations
 

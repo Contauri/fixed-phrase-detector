@@ -240,6 +240,11 @@ def export_l0_l4_noemb(core: UnifiedMweV4, out_dir: Path, force: bool = False) -
             quantization_recipe=[mk_op(qtyping.TFLOperationName.ALL_SUPPORTED, 8, "CHANNELWISE")],
         ).quantize(serialize_to_path=str(int8_path))
 
+    verify_lo_l4_noemb_tflite(int8_path, core.hidden_size)
+    return fp32_path, int8_path
+
+
+def verify_lo_l4_noemb_tflite(int8_path: Path, hidden_size: int) -> None:
     # Sanity-check exported signature and ensure embedding matrix is absent.
     lo = Interpreter(model_path=str(int8_path))
     lo.allocate_tensors()
@@ -250,13 +255,12 @@ def export_l0_l4_noemb(core: UnifiedMweV4, out_dir: Path, force: bool = False) -
     lo_in = verify_mod.map_inputs(lo)
     in0 = next(d for d in in_d if d["index"] == lo_in[0])
     in1 = next(d for d in in_d if d["index"] == lo_in[1])
-    assert tuple(int(v) for v in in0["shape"]) == (1, SEQ_LEN, core.hidden_size), f"Bad input[0] shape: {in0['shape']}"
+    assert tuple(int(v) for v in in0["shape"]) == (1, SEQ_LEN, hidden_size), f"Bad input[0] shape: {in0['shape']}"
     assert in0["dtype"] == np.float32, f"Bad input[0] dtype: {in0['dtype']}"
     assert tuple(int(v) for v in in1["shape"]) == (1, SEQ_LEN), f"Bad input[1] shape: {in1['shape']}"
     raw_mb = int8_path.stat().st_size / (1024 * 1024)
     assert raw_mb < 12.0, f"L0_L4_noemb_int8 unexpectedly large ({raw_mb:.2f} MB); emb_table may still be inside!"
     print(f"L0_L4_noemb_int8 verified: raw={raw_mb:.2f} MB, gz={gz_bytes(int8_path) / (1024 * 1024):.2f} MB", flush=True)
-    return fp32_path, int8_path
 
 
 def run_modular_sentence(lo, hi, lo_in, lo_out, hi_in, hi_out, emb_reader: Emb4Reader, core_emb: Emb4Reader, tens: list) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
@@ -346,6 +350,7 @@ def main() -> int:
         src_hi = args.reuse_base_tflite / "mwe_v4_L4_L12_int8.tflite"
         shutil.copy2(src_lo, lo_dst)
         shutil.copy2(src_hi, hi_dst)
+        verify_lo_l4_noemb_tflite(lo_dst, core.hidden_size)
         print(f"Reused base TFLite files from {args.reuse_base_tflite}", flush=True)
     else:
         _, lo_int8_work = export_l0_l4_noemb(core, work_dir, force=args.force_export)
@@ -467,7 +472,7 @@ def main() -> int:
 
         lc = v3_thresh["per_lang"][lang]
         l_thresh = {
-            "schema_version": 7,
+            "schema_version": base_cfg["schema_version"],
             "lang": lang,
             "compat_id": compat_id,
             "s1_th": float(lc["s1_th"]),
@@ -683,14 +688,17 @@ def main() -> int:
             for h in fp_hits:
                 s1_w.update(h["_wis"])
             non_s1 = [float(verify_mod.sigmoid(t4[0, wi, 0])) for wi in range(len(kept)) if wi not in s1_w]
-            do_exit = all(abs(float(c4[0, i])) >= tau for i in range(len(vh))) and (
-                (not cfg["use_ov"]) or ((max(non_s1) if non_s1 else 0.0) < ov_max)
-            )
+            max_non_s1 = max(non_s1) if non_s1 else 0.0
+            c4_ok = all(abs(float(c4[0, i])) >= tau for i in range(len(vh)))
+            do_exit = c4_ok and ((not cfg["use_ov"]) or (max_non_s1 < ov_max))
+            # modeB always enables open-vocab decoding, so its early exit must guard ov_max.
+            do_exit_b = c4_ok and (max_non_s1 < ov_max)
             if vh or cfg["use_ov"]:
                 n_neural += 1
                 if do_exit:
                     n_exit += 1
             te, pe, ce = (t4, p4, c4) if do_exit else (t12, p12, c12)
+            te_b, pe_b, ce_b = (t4, p4, c4) if do_exit_b else (t12, p12, c12)
 
             if not vh and not cfg["use_ov"]:
                 preds = decode_eval(t12, p12, c12, fp_hits, vh, kept, float(cfg["s1_th"]), False, 3.5)
@@ -706,7 +714,7 @@ def main() -> int:
             fp_b12 += len(preds_b12 - golds)
             fn_b12 += len(golds - preds_b12)
 
-            preds_bee = decode_eval(te, pe, ce, fp_hits, vh, kept, r2_th, True, max(r2_th, 2.5))
+            preds_bee = decode_eval(te_b, pe_b, ce_b, fp_hits, vh, kept, r2_th, True, max(r2_th, 2.5))
             tp_bee += len(preds_bee & golds)
             fp_bee += len(preds_bee - golds)
             fn_bee += len(golds - preds_bee)

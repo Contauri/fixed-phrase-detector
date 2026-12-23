@@ -141,7 +141,7 @@ jobs:
             --write-metrics "$out/metrics.json"
           )
           if [[ "$STRICT_PARITY" == 'true' ]]; then
-            # Allow up to 4 verified borderline phrase mismatches across 44 rows for XNNPACK x86_64 vs ARM64 rounding.
+            # Allow up to 4 verified borderline phrase mismatches across 46 rows for XNNPACK x86_64 vs ARM64 rounding.
             # emb4, stage1, and any non-borderline phrase mismatch always fail regardless of --max-mismatches.
             flags+=(--strict-parity --max-mismatches 4)
           fi

@@ -359,6 +359,7 @@ def classify_phrase_mismatch(
     if not diff_spans or tok_use is None:
         return {"borderline": False, "reason": "non_borderline", "margins": span_margins}
 
+    ov_0: set[tuple[int, ...]] | None = None
     ov_hi: set[tuple[int, ...]] | None = None
     ov_lo: set[tuple[int, ...]] | None = None
     all_ok = True
@@ -372,13 +373,18 @@ def classify_phrase_mismatch(
             # Dropped or extra fast_path span is never borderline.
             all_ok = False
         elif cfg["use_ov"] and pair_use is not None:
-            if ov_hi is None or ov_lo is None:
+            if ov_0 is None or ov_hi is None or ov_lo is None:
+                ov_0 = _ov_envelope_spans(tok_use, pair_use, kept, s1_keys, float(cfg["ov_th"]), 0.0)
                 ov_hi = _ov_envelope_spans(tok_use, pair_use, kept, s1_keys, float(cfg["ov_th"]), +borderline_margin)
                 ov_lo = _ov_envelope_spans(tok_use, pair_use, kept, s1_keys, float(cfg["ov_th"]), -borderline_margin)
             if sp in got_set:
-                ok = (sp not in ov_lo) or (sp not in ov_hi)
+                sp_set = set(sp)
+                ok = (sp in ov_0) and any(
+                    (sp not in env) and not any((set(o) & sp_set) and (o not in exp_set) for o in env)
+                    for env in (ov_lo, ov_hi)
+                )
             else:
-                ok = (sp in ov_lo) or (sp in ov_hi)
+                ok = (sp not in ov_0) and ((sp in ov_lo) or (sp in ov_hi))
             span_margins[str(list(sp))] = round(borderline_margin if ok else 1.0, 4)
             if not ok:
                 all_ok = False
@@ -554,7 +560,7 @@ def main() -> int:
         probe_ids = row.get("emb_probe_token_ids", [])
         probe_vals = row.get("emb_probe_values", [])
         probe_dims = [int(d) for d in row.get("emb_probe_dims", [])]
-        row_emb_ok = len(probe_ids) == len(probe_vals)
+        row_emb_ok = bool(probe_ids) and len(probe_ids) == len(probe_vals)
         for tid, exp_head in zip(probe_ids, probe_vals):
             full_vec = emb_reader.dequantize_token_with_fallback_list(int(tid), core_emb)
             got = [full_vec[d] for d in probe_dims] if probe_dims else full_vec[: len(exp_head)]

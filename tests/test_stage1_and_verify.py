@@ -340,20 +340,70 @@ class TestStage1Emb4MbpeAndConfig(unittest.TestCase):
         )
         self.assertFalse(v5["borderline"])
 
-        # Genuine OV boundary flip (neighbor at +0.15 drops at -0.35 leaving [3, 4]) passes
+        # Genuine OV boundary flip (neighbor at -0.15 stays above soft_thresh 0.4 at 0.0, drops at -0.35 leaving [3, 4]) passes
         tok_b = np.full((1, 5, 2), -5.0, dtype=np.float32)
-        tok_b[0, 1, 0] = 0.15
+        tok_b[0, 1, 0] = -0.15
         tok_b[0, 2, 0] = 3.4
         tok_b[0, 3, 0] = 3.9
         pair_b = np.full((1, 5, 5), -5.0, dtype=np.float32)
         pair_b[0, 1, 2] = pair_b[0, 2, 1] = 1.6
+        pair_b[0, 1, 3] = pair_b[0, 3, 1] = 1.6
         pair_b[0, 2, 3] = pair_b[0, 3, 2] = 3.5
+        self.assertEqual(verify_mod._ov_envelope_spans(tok_b, pair_b, kept, set(), 3.0, 0.0), set())
+        self.assertEqual(verify_mod._ov_envelope_spans(tok_b, pair_b, kept, set(), 3.0, -0.35), {(3, 4)})
         v6 = verify_mod.classify_phrase_mismatch(
             got_phrases=[], exp_phrases=[[3, 4]], cand_logit_by_span={},
             s1_keys=set(), kept=kept, tok_use=tok_b, pair_use=pair_b,
             cfg=cfg_ov, borderline_margin=0.35,
         )
         self.assertTrue(v6["borderline"])
+
+        # Dropped +10.0 OV span must FAIL (present in ov_0, ov_lo, and ov_hi)
+        tok_strong = np.full((1, 5, 2), -5.0, dtype=np.float32)
+        tok_strong[0, 2, 0] = 10.0
+        tok_strong[0, 3, 0] = 10.0
+        pair_strong = np.full((1, 5, 5), -5.0, dtype=np.float32)
+        pair_strong[0, 2, 3] = pair_strong[0, 3, 2] = 10.0
+        v7 = verify_mod.classify_phrase_mismatch(
+            got_phrases=[], exp_phrases=[[3, 4]], cand_logit_by_span={},
+            s1_keys=set(), kept=kept, tok_use=tok_strong, pair_use=pair_strong,
+            cfg=cfg_ov, borderline_margin=0.35,
+        )
+        self.assertFalse(v7["borderline"])
+
+        # Disjoint borderline Stage 1 flip plus dropped +10.0 OV span must FAIL
+        v8 = verify_mod.classify_phrase_mismatch(
+            got_phrases=[[1, 2]], exp_phrases=[[3, 4]], cand_logit_by_span={(1, 2): 1.65},
+            s1_keys={(1, 2)}, kept=kept, tok_use=tok_strong, pair_use=pair_strong,
+            cfg=cfg_ov, borderline_margin=0.35,
+        )
+        self.assertFalse(v8["borderline"])
+
+        # Fabricated -5.0 OV span (not in ov_0) must FAIL
+        v9 = verify_mod.classify_phrase_mismatch(
+            got_phrases=[[3, 4]], exp_phrases=[], cand_logit_by_span={},
+            s1_keys=set(), kept=kept, tok_use=tok_zero, pair_use=pair_zero,
+            cfg=cfg_ov, borderline_margin=0.35,
+        )
+        self.assertFalse(v9["borderline"])
+
+        # Extra OV span whose +0.35 envelope merges into an unexpected +5.0 partner must FAIL
+        tok_merge = np.full((1, 5, 2), -5.0, dtype=np.float32)
+        tok_merge[0, 1, 0] = 5.0
+        tok_merge[0, 2, 0] = 3.5
+        tok_merge[0, 3, 0] = 3.5
+        pair_merge = np.full((1, 5, 5), -5.0, dtype=np.float32)
+        pair_merge[0, 1, 2] = pair_merge[0, 2, 1] = -0.1
+        pair_merge[0, 1, 3] = pair_merge[0, 3, 1] = -0.1
+        pair_merge[0, 2, 3] = pair_merge[0, 3, 2] = 5.0
+        self.assertIn((3, 4), verify_mod._ov_envelope_spans(tok_merge, pair_merge, kept, set(), 3.0, 0.0))
+        self.assertIn((2, 3, 4), verify_mod._ov_envelope_spans(tok_merge, pair_merge, kept, set(), 3.0, 0.35))
+        v10 = verify_mod.classify_phrase_mismatch(
+            got_phrases=[[3, 4]], exp_phrases=[], cand_logit_by_span={},
+            s1_keys=set(), kept=kept, tok_use=tok_merge, pair_use=pair_merge,
+            cfg=cfg_ov, borderline_margin=0.35,
+        )
+        self.assertFalse(v10["borderline"])
 
 
 if __name__ == "__main__":
