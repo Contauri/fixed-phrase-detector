@@ -261,7 +261,7 @@ class BinaryStage1Matcher:
             prio = TIER_PRIORITY_BY_CODE[tcode]
             ratio = unpack_ratio(ratio_u16)
             prev = found.get(key)
-            if prev is None or prio > prev["_prio"] or ratio > float(prev["idiom_ratio"]):
+            if prev is None or prio > prev["_prio"] or (prio == prev["_prio"] and ratio > float(prev["idiom_ratio"])):
                 phrase, disc = format_phrase(words_by_id, list(key))
                 found[key] = {
                     "token_ids": list(key),
