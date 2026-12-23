@@ -29,7 +29,7 @@ EMB_PROBE_DIMS = [0, 1, 2, 3, 32, 33, 192, 193, 376, 377, 382, 383]
 
 
 def _build_stress_rows(tok: StandaloneMbpeTokenizer) -> list[dict]:
-    """Deterministic 8-row stress suite covering >48 words, >62 BPE subwords, >16 hits, and NFD Unicode."""
+    """Deterministic 10-row stress suite covering >48 words, >62 BPE subwords, >16 hits, NFD Unicode, blocked hits, and post-16 fast_path."""
     specs = [
         # 2 long sentences (>48 words)
         ("en", "In fact by the way on the other hand at the same time as soon as possible she turned the bright light off in the quiet room while he looked forward to going back home after a long day at work in the middle of winter and they gave up trying to make up for it before night."),
@@ -43,6 +43,10 @@ def _build_stress_rows(tok: StandaloneMbpeTokenizer) -> list[dict]:
         # 2 NFD Unicode sentences (Polish NFD ż + Spanish/French NFD combining marks)
         ("pl", "W kaz\u0307dym razie moz\u0307e juz\u0307 przyszedl, zdaje sie\u0328, z\u0307e ma racje\u0328."),
         ("es", "Despue\u0301s de an\u0303os, si\u0301, por fin tuvo lugar la reunio\u0301n y tomo\u0301 cafe\u0301."),
+        # 1 blocked-hit row (all 3 English blocked canonicals: 'go to', 'close to', 'so much')
+        ("en", "She wanted to go to the park close to home so much, and by the way she turned the light off."),
+        # 1 post-16 fast_path overflow row ('at any rate' appears after 20 active non-fast-path hits)
+        ("en", "In fact on the other hand at least at last in the end in order to as well as for instance of course at all right now all right once more point of view look out at any rate."),
     ]
     out: list[dict] = []
     for lang, text in specs:
@@ -86,7 +90,7 @@ def add_regular_file(tf: tarfile.TarFile, src: Path, arcname: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v7")
+    parser.add_argument("--version", default="v8")
     parser.add_argument("--modular-dir", required=True, type=Path)
     parser.add_argument("--source-fixture", required=True, type=Path)
     parser.add_argument("--thresholds", type=Path, default=REPO_ROOT / "config" / "thresholds.json")
@@ -223,7 +227,7 @@ def main() -> int:
                     delta_probes.append(itid)
             elif itid not in core_probes and len(core_probes) < 2:
                 core_probes.append(itid)
-        probe_ids = core_probes + delta_probes + [999999]
+        probe_ids = core_probes + delta_probes + [3, 999999]
         probe_vals = []
         for pid in probe_ids:
             full_vec = emb_reader.dequantize_token_with_fallback_list(pid, core_emb)
@@ -242,6 +246,24 @@ def main() -> int:
 
     fixture_path = out_dir / "parity_fixture.json"
     fixture_path.write_text(json.dumps(fixture_rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # Sanity-check fixture coverage invariants (blocked hits and post-16 fast_path overflow).
+    total_blocked = 0
+    found_post16_fp = False
+    for fr in fixture_rows:
+        toks = [{"id": int(tid), "form": str(w), "isPunct": bool(p)} for tid, w, p in zip(fr["token_ids"], fr["words"], fr["is_punct"])][: verify_mod.MAX_WORDS]
+        hits = [h for h in matchers[fr["lang"]].match_tokens(toks) if len(h["token_ids"]) >= 2]
+        non_fp = 0
+        for h in hits:
+            if h["is_blocked"]:
+                total_blocked += 1
+            elif h["is_fast_path"]:
+                if non_fp >= verify_mod.MAX_CANDS:
+                    found_post16_fp = True
+            else:
+                non_fp += 1
+    assert total_blocked > 0, "Expected at least one is_blocked Stage 1 hit in parity_fixture.json"
+    assert found_post16_fp, "Expected at least one is_fast_path hit occurring after >= MAX_CANDS active neural hits"
 
     base_archive_name = f"contauri-mwe-base-{args.version}.tar.gz"
     base_archive_path = out_dir / base_archive_name

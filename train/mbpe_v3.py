@@ -52,8 +52,17 @@ def _is_single_codepoint_utf8(b: bytes) -> bool:
         return False
 
 
+_HEX_UPPER = frozenset(b"0123456789ABCDEF")
+
+
 def _is_byte_token(b: bytes) -> bool:
-    return len(b) == 6 and b[:3] == b"<0x" and b[5:6] == b">"
+    return (
+        len(b) == 6
+        and b[:3] == b"<0x"
+        and b[5:6] == b">"
+        and b[3] in _HEX_UPPER
+        and b[4] in _HEX_UPPER
+    )
 
 
 def read_mbpe_vocab_strings(raw: bytes) -> list[str]:
@@ -128,8 +137,12 @@ def compile_mbpe_v3_bytes(src_bytes: bytes) -> bytes:
     entry_ids: list[int] = []
     entry_offsets: list[int] = [0]
     prev = struct.unpack_from("<I", src_bytes, offsets_start)[0]
+    if prev > pool_bytes:
+        raise ValueError(f"Invalid initial MBPE v{version} offset: {prev}")
     for tid in range(vocab_count):
         nxt = struct.unpack_from("<I", src_bytes, offsets_start + (tid + 1) * 4)[0]
+        if nxt < prev or nxt > pool_bytes:
+            raise ValueError(f"Invalid MBPE v{version} offset at {tid}: {prev}..{nxt} (pool={pool_bytes})")
         ln = nxt - prev
         if 1 <= ln <= 6:
             tok_bytes = src_bytes[pool_start + prev : pool_start + nxt]
@@ -216,8 +229,8 @@ def verify_mbpe_v3_bytes(raw: bytes) -> dict[str, int]:
 
     offsets_off = entries_off + entry_count * 4
     prev_off = struct.unpack_from("<I", raw, offsets_off)[0]
-    if prev_off > pool_bytes:
-        raise ValueError(f"Invalid MBPE v3 initial offset: {prev_off}")
+    if prev_off != 0:
+        raise ValueError(f"Invalid MBPE v3 initial offset: {prev_off} (expected 0)")
     seen_ids: set[int] = set()
     for i in range(entry_count):
         tid = struct.unpack_from("<I", raw, entries_off + i * 4)[0]
@@ -233,10 +246,8 @@ def verify_mbpe_v3_bytes(raw: bytes) -> dict[str, int]:
         if not (1 <= tok_len <= 6):
             raise ValueError(f"Invalid MBPE v3 entry length at {i}: {tok_len} (expected 1..6)")
         tok_bytes = raw[MBPE_V3_HEADER_BYTES + prev_off : MBPE_V3_HEADER_BYTES + nxt_off]
-        try:
-            tok_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"Invalid UTF-8 in MBPE v3 entry at {i} (tid={tid})") from exc
+        if not (_is_single_codepoint_utf8(tok_bytes) or _is_byte_token(tok_bytes)):
+            raise ValueError(f"Invalid MBPE v3 entry bytes at {i} (tid={tid}): {tok_bytes!r}")
         prev_off = nxt_off
 
     vals_off = merges_off + merge_count * KEY_BYTES

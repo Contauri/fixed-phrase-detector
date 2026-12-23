@@ -261,6 +261,99 @@ class TestStage1Emb4MbpeAndConfig(unittest.TestCase):
         dup_ids = hdr2 + b"ab" + b"\x00\x00" + struct.pack("<IIIII", 1, 1, 0, 1, 2)
         with self.assertRaises(ValueError):
             verify_mbpe_v3_bytes(dup_ids)
+        # Multi-codepoint entry "ab"
+        hdr3 = struct.pack("<4sIIIIII", b"MBPE", 3, 4, 1, 0, 2, 44)
+        multi_cp = hdr3 + b"ab" + b"\x00\x00" + struct.pack("<III", 1, 0, 2)
+        with self.assertRaises(ValueError):
+            verify_mbpe_v3_bytes(multi_cp)
+        # 5-byte non-byte-token entry "abcde"
+        hdr4 = struct.pack("<4sIIIIII", b"MBPE", 3, 4, 1, 0, 5, 48)
+        five_b = hdr4 + b"abcde" + b"\x00\x00\x00" + struct.pack("<III", 1, 0, 5)
+        with self.assertRaises(ValueError):
+            verify_mbpe_v3_bytes(five_b)
+        # Malformed hex byte token "<0xZZ>"
+        hdr5 = struct.pack("<4sIIIIII", b"MBPE", 3, 4, 1, 0, 6, 48)
+        bad_hex = hdr5 + b"<0xZZ>" + b"\x00\x00" + struct.pack("<III", 1, 0, 6)
+        with self.assertRaises(ValueError):
+            verify_mbpe_v3_bytes(bad_hex)
+        # Non-zero initial offset
+        hdr6 = struct.pack("<4sIIIIII", b"MBPE", 3, 4, 1, 0, 2, 44)
+        nonzero_init = hdr6 + b"ab" + b"\x00\x00" + struct.pack("<III", 1, 1, 2)
+        with self.assertRaises(ValueError):
+            verify_mbpe_v3_bytes(nonzero_init)
+
+    def test_classify_phrase_mismatch_closes_row_and_neighbor_bypasses(self) -> None:
+        import numpy as np
+
+        cfg_no_ov = {"s1_th": 1.5, "ov_th": 3.0, "use_ov": False}
+        cfg_ov = {"s1_th": 1.5, "ov_th": 3.0, "use_ov": True}
+        kept = [1, 2, 3, 4, 5]
+        tok_zero = np.full((1, 5, 2), -5.0, dtype=np.float32)
+        pair_zero = np.full((1, 5, 5), -5.0, dtype=np.float32)
+
+        # Genuine borderline Stage 1 margin passes
+        v1 = verify_mod.classify_phrase_mismatch(
+            got_phrases=[[1, 2]], exp_phrases=[], cand_logit_by_span={(1, 2): 1.65},
+            s1_keys={(1, 2)}, kept=kept, tok_use=tok_zero, pair_use=pair_zero,
+            cfg=cfg_no_ov, borderline_margin=0.35,
+        )
+        self.assertTrue(v1["borderline"])
+        self.assertEqual(v1["reason"], "threshold_margin")
+
+        # Non-borderline Stage 1 mismatch fails even if alt_phrases differs from expected
+        v2 = verify_mod.classify_phrase_mismatch(
+            got_phrases=[[1, 2]], exp_phrases=[], cand_logit_by_span={(1, 2): 3.2},
+            s1_keys={(1, 2)}, kept=kept, tok_use=tok_zero, pair_use=pair_zero,
+            cfg=cfg_no_ov, borderline_margin=0.35, alt_phrases=[[3, 4]],
+        )
+        self.assertFalse(v2["borderline"])
+
+        # Exact alternate-branch match verifies genuine L4/L12 early-exit flip
+        v3 = verify_mod.classify_phrase_mismatch(
+            got_phrases=[[1, 2]], exp_phrases=[[3, 4]], cand_logit_by_span={(1, 2): 3.2},
+            s1_keys={(1, 2)}, kept=kept, tok_use=tok_zero, pair_use=pair_zero,
+            cfg=cfg_no_ov, borderline_margin=0.35, alt_phrases=[[3, 4]],
+        )
+        self.assertTrue(v3["borderline"])
+        self.assertEqual(v3["reason"], "l4_exit_flip")
+
+        # Dropped fast_path span is never borderline
+        v4 = verify_mod.classify_phrase_mismatch(
+            got_phrases=[], exp_phrases=[[1, 2]], cand_logit_by_span={},
+            s1_keys={(1, 2)}, kept=kept, tok_use=tok_zero, pair_use=pair_zero,
+            cfg=cfg_no_ov, borderline_margin=0.35,
+        )
+        self.assertFalse(v4["borderline"])
+
+        # Large-margin OV mismatch with unrelated adjacent token near logit 0.0 must FAIL
+        tok_adj = np.full((1, 5, 2), -5.0, dtype=np.float32)
+        tok_adj[0, 0, 0] = 0.01  # unrelated neighbor at token 1
+        tok_adj[0, 2, 0] = 5.0
+        tok_adj[0, 3, 0] = 5.0
+        pair_adj = np.full((1, 5, 5), -5.0, dtype=np.float32)
+        pair_adj[0, 2, 3] = 5.0
+        pair_adj[0, 3, 2] = 5.0
+        v5 = verify_mod.classify_phrase_mismatch(
+            got_phrases=[[3, 4]], exp_phrases=[], cand_logit_by_span={},
+            s1_keys=set(), kept=kept, tok_use=tok_adj, pair_use=pair_adj,
+            cfg=cfg_ov, borderline_margin=0.35,
+        )
+        self.assertFalse(v5["borderline"])
+
+        # Genuine OV boundary flip (neighbor at +0.15 drops at -0.35 leaving [3, 4]) passes
+        tok_b = np.full((1, 5, 2), -5.0, dtype=np.float32)
+        tok_b[0, 1, 0] = 0.15
+        tok_b[0, 2, 0] = 3.4
+        tok_b[0, 3, 0] = 3.9
+        pair_b = np.full((1, 5, 5), -5.0, dtype=np.float32)
+        pair_b[0, 1, 2] = pair_b[0, 2, 1] = 1.6
+        pair_b[0, 2, 3] = pair_b[0, 3, 2] = 3.5
+        v6 = verify_mod.classify_phrase_mismatch(
+            got_phrases=[], exp_phrases=[[3, 4]], cand_logit_by_span={},
+            s1_keys=set(), kept=kept, tok_use=tok_b, pair_use=pair_b,
+            cfg=cfg_ov, borderline_margin=0.35,
+        )
+        self.assertTrue(v6["borderline"])
 
 
 if __name__ == "__main__":

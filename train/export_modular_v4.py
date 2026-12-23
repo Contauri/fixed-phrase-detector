@@ -18,6 +18,7 @@ import shutil
 import struct
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 import litert_torch
@@ -140,7 +141,7 @@ def collect_lang_vocab_ids(
         if not variant or variant in ("GAP", "POSS", "REFL") or variant in encoded_cache:
             return
         encoded_cache.add(variant)
-        norm = variant.replace(" ", "▁")
+        norm = unicodedata.normalize("NFC", variant).replace(" ", "▁")
         pref = norm if norm.startswith("▁") else ("▁" + norm)
         for p in re.findall(r"▁[^▁]*|[^▁]+", pref):
             for tid in tok._encode_piece(p):
@@ -304,6 +305,8 @@ def main() -> int:
     parser.add_argument("--r2-eval-json", required=True, type=Path)
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--force-export", action="store_true")
+    parser.add_argument("--reuse-base-tflite", type=Path, help="Copy pre-exported L0_L4_noemb and L4_L12 int8 TFLite files from this dir")
+    parser.add_argument("--model-version", default="", help="Override base_config.json model_version (defaults to thresholds file)")
     parser.add_argument("--skip-eval", action="store_true")
     parser.add_argument("--max-gold-rows", type=int, default=0)
     args = parser.parse_args()
@@ -335,14 +338,19 @@ def main() -> int:
     core.load_state_dict(ckpt["state_dict"])
     core.eval()
 
-    _, lo_int8_work = export_l0_l4_noemb(core, work_dir, force=args.force_export)
-
-    # Stage base assets (read full vocab strings from source v1/v2 before compiling slim MBPE v3).
     lo_dst = base_dir / "mwe_v4_L0_L4_noemb_int8.tflite"
     hi_dst = base_dir / "mwe_v4_L4_L12_int8.tflite"
     bpe_dst = base_dir / "mwe_bpe.bin"
-    shutil.copy2(lo_int8_work, lo_dst)
-    shutil.copy2(args.hi_model, hi_dst)
+    if args.reuse_base_tflite is not None:
+        src_lo = args.reuse_base_tflite / "mwe_v4_L0_L4_noemb_int8.tflite"
+        src_hi = args.reuse_base_tflite / "mwe_v4_L4_L12_int8.tflite"
+        shutil.copy2(src_lo, lo_dst)
+        shutil.copy2(src_hi, hi_dst)
+        print(f"Reused base TFLite files from {args.reuse_base_tflite}", flush=True)
+    else:
+        _, lo_int8_work = export_l0_l4_noemb(core, work_dir, force=args.force_export)
+        shutil.copy2(lo_int8_work, lo_dst)
+        shutil.copy2(args.hi_model, hi_dst)
     mbpe_strings = load_mbpe_vocab_strings(args.bpe_bin)
     raw_bpe = compile_mbpe_v3_bytes(args.bpe_bin.read_bytes())
     verify_mbpe_v3_bytes(raw_bpe)
@@ -391,9 +399,10 @@ def main() -> int:
     core_emb_path.write_bytes(core_emb_raw)
     core_emb_reader = Emb4Reader(core_emb_raw)
 
+    model_version = args.model_version or str(v3_thresh.get("model_version", "v8"))
     base_cfg = {
-        "schema_version": 7,
-        "model_version": "v6",
+        "schema_version": int(v3_thresh.get("schema_version", 7)),
+        "model_version": model_version,
         "compat_id": "",
         "seq_len": int(v3_thresh["seq_len"]),
         "max_words": int(v3_thresh["max_words"]),
@@ -548,6 +557,8 @@ def main() -> int:
                     "idiom_ratio": c.get("idiom_ratio", 0.0),
                     "is_basic_motion": c.get("is_basic_motion", False),
                     "is_slot_or_refl": c.get("is_slot_or_refl", False),
+                    "is_blocked": bool(c.get("is_blocked", False)),
+                    "is_fast_path": bool(c.get("is_fast_path", False)),
                 }
                 for c in r["candidates"]
             ]
@@ -555,7 +566,7 @@ def main() -> int:
                 "words": words, "token_ids": tids, "is_punct": isp,
                 "input_ids": input_ids, "attention_mask": attn, "word_spans": spans,
             }
-            tens, vh = verify_mod.encode_tensors(row_tmp, hits)
+            tens, vh, _fp_hits = verify_mod.encode_tensors(row_tmp, hits)
             if not vh:
                 continue
             t_args = [torch.from_numpy(a).long() if i < 2 else torch.from_numpy(a).float() for i, a in enumerate(tens)]
@@ -591,10 +602,12 @@ def main() -> int:
     }
     print("[PARITY]", parity_summary, flush=True)
 
-    # 13-set Gold modeB F1 comparison vs R2 baseline (eval_12lang_r2_clean.json)
+    # 13-set Gold eval: shipped config with L4 early exit, plus apples-to-apples modeB vs R2 baseline.
     r2_gold = json.loads(args.r2_eval_json.read_text(encoding="utf-8")).get("gold", {})
+    tau = float(base_cfg["early_exit_tau"])
+    ov_max = float(base_cfg["early_exit_ov_max"])
     gold_out: dict[str, dict] = {}
-    print("\n13-set Gold modeB F1 (modular v4 vs v3/R2 clean baseline):", flush=True)
+    print("\n13-set Gold eval (shipped early-exit + apples-to-apples modeB vs R2 FP32):", flush=True)
     for eval_name, lang in GOLD_EVALS:
         p = resolve_eval_path(args.eval_dir, eval_name)
         if p is None:
@@ -604,8 +617,44 @@ def main() -> int:
         if args.max_gold_rows > 0:
             rows = rows[: args.max_gold_rows]
         cfg = v3_thresh["per_lang"][lang]
+        r2_m = r2_gold.get(eval_name, {}).get("modeB", {})
+        r2_f1 = r2_m.get("f1")
+        r2_th = float(r2_m.get("thresh", cfg["s1_th"]))
         bl_set = bl_active.get(lang, set())
         tp = fp = fn = 0
+        tp_b12 = fp_b12 = fn_b12 = 0
+        tp_bee = fp_bee = fn_bee = 0
+        n_neural = n_exit = 0
+
+        def decode_eval(tu, pu, cu, fp_hits, vh, kept, s1_th: float, use_ov: bool, ov_th: float) -> set[tuple[int, ...]]:
+            pool = []
+            s1_keys: set[tuple[int, ...]] = set()
+            for h in fp_hits:
+                if str(h.get("canonical", "")).lower() in bl_set:
+                    continue
+                s1_keys.add(tuple(sorted(h["token_ids"])))
+                pool.append({"token_ids": h["token_ids"], "score": 100.0})
+            for i, h in enumerate(vh):
+                if str(h.get("canonical", "")).lower() in bl_set:
+                    continue
+                s1_keys.add(tuple(sorted(h["token_ids"])))
+                sc = float(cu[0, i])
+                if sc >= s1_th:
+                    pool.append({"token_ids": h["token_ids"], "score": sc})
+            if use_ov:
+                n = len(kept)
+                tp_p = verify_mod.sigmoid(tu[0, :n, 0]).tolist()
+                pp_p = verify_mod.sigmoid(pu[0, :n, :n]).tolist()
+                for sp in verify_mod.decode_fixed_phrases(tp_p, pp_p, kept, 0.5, 0.5):
+                    tup = tuple(sorted(sp))
+                    if tup in s1_keys:
+                        continue
+                    wis = [kept.index(x) for x in sp if x in kept]
+                    sc = float(np.mean([tu[0, w, 0] for w in wis])) if wis else 0.0
+                    if sc >= ov_th:
+                        pool.append({"token_ids": sp, "score": sc})
+            return {tuple(sorted(c["token_ids"])) for c in verify_mod.dedup_by_score(pool)}
+
         for r in rows:
             td = r["tokens"][:MAX_WORDS]
             ti = [int(t["id"]) for t in td]
@@ -625,47 +674,72 @@ def main() -> int:
                 "input_ids": input_ids, "attention_mask": attn, "word_spans": spans,
             }
             tens, vh, fp_hits = verify_mod.encode_tensors(row_tmp, s1_hits)
-            _h4, _t4, _p4, _c4, t12, p12, c12, _, _ = run_modular_sentence(
+            _h4, t4, p4, c4, t12, p12, c12, _, _ = run_modular_sentence(
                 lo, hi, lo_in, lo_out, hi_in, hi_out, emb_readers[lang], core_emb_reader, tens
             )
-            pool = []
-            s1_keys = set()
+            s1_w = set()
+            for h in vh:
+                s1_w.update(h["_wis"])
             for h in fp_hits:
-                if str(h.get("canonical", "")).lower() in bl_set:
-                    continue
-                s1_keys.add(tuple(sorted(h["token_ids"])))
-                pool.append({"token_ids": h["token_ids"], "score": 100.0})
-            for i, h in enumerate(vh):
-                if h["is_blocked"] or str(h.get("canonical", "")).lower() in bl_set:
-                    continue
-                s1_keys.add(tuple(sorted(h["token_ids"])))
-                sc = float(c12[0, i])
-                if sc >= float(cfg["s1_th"]):
-                    pool.append({"token_ids": h["token_ids"], "score": sc})
-            if cfg["use_ov"]:
-                n = len(kept)
-                tp_p = verify_mod.sigmoid(t12[0, :n, 0]).tolist()
-                pp_p = verify_mod.sigmoid(p12[0, :n, :n]).tolist()
-                for sp in verify_mod.decode_fixed_phrases(tp_p, pp_p, kept, 0.5, 0.5):
-                    tup = tuple(sorted(sp))
-                    if tup in s1_keys:
-                        continue
-                    wis = [kept.index(x) for x in sp if x in kept]
-                    sc = float(np.mean([t12[0, w, 0] for w in wis])) if wis else 0.0
-                    if sc >= float(cfg["ov_th"]):
-                        pool.append({"token_ids": sp, "score": sc})
-            preds = {tuple(sorted(c["token_ids"])) for c in verify_mod.dedup_by_score(pool)}
+                s1_w.update(h["_wis"])
+            non_s1 = [float(verify_mod.sigmoid(t4[0, wi, 0])) for wi in range(len(kept)) if wi not in s1_w]
+            do_exit = all(abs(float(c4[0, i])) >= tau for i in range(len(vh))) and (
+                (not cfg["use_ov"]) or ((max(non_s1) if non_s1 else 0.0) < ov_max)
+            )
+            if vh or cfg["use_ov"]:
+                n_neural += 1
+                if do_exit:
+                    n_exit += 1
+            te, pe, ce = (t4, p4, c4) if do_exit else (t12, p12, c12)
+
+            if not vh and not cfg["use_ov"]:
+                preds = decode_eval(t12, p12, c12, fp_hits, vh, kept, float(cfg["s1_th"]), False, 3.5)
+            else:
+                preds = decode_eval(te, pe, ce, fp_hits, vh, kept, float(cfg["s1_th"]), bool(cfg["use_ov"]), float(cfg["ov_th"]))
             tp += len(preds & golds)
             fp += len(preds - golds)
             fn += len(golds - preds)
 
+            # Apples-to-apples modeB at R2 threshold (use_ov=True, ov_th=max(r2_th, 2.5)).
+            preds_b12 = decode_eval(t12, p12, c12, fp_hits, vh, kept, r2_th, True, max(r2_th, 2.5))
+            tp_b12 += len(preds_b12 & golds)
+            fp_b12 += len(preds_b12 - golds)
+            fn_b12 += len(golds - preds_b12)
+
+            preds_bee = decode_eval(te, pe, ce, fp_hits, vh, kept, r2_th, True, max(r2_th, 2.5))
+            tp_bee += len(preds_bee & golds)
+            fp_bee += len(preds_bee - golds)
+            fn_bee += len(golds - preds_bee)
+
         m = prf(tp, fp, fn)
-        r2_m = r2_gold.get(eval_name, {}).get("modeB", {})
-        r2_f1 = r2_m.get("f1")
+        m["early_exit_pct"] = round(n_exit * 100.0 / max(1, n_neural), 1)
+        mb12 = prf(tp_b12, fp_b12, fn_b12)
+        mbee = prf(tp_bee, fp_bee, fn_bee)
         f1_pct = round(m["f1"] * 100.0, 2)
-        delta = round(f1_pct - r2_f1, 2) if r2_f1 is not None else None
-        gold_out[eval_name] = {"lang": lang, "modular_v4": m, "f1_pct": f1_pct, "r2_f1": r2_f1, "delta_f1_pct": delta}
-        print(f"  {eval_name:12s} ({lang}): P={m['p']:.4f} R={m['r']:.4f} F1={f1_pct:5.2f}% | R2={r2_f1}% | delta={delta:+.2f}pp", flush=True)
+        f1_b12_pct = round(mb12["f1"] * 100.0, 2)
+        f1_bee_pct = round(mbee["f1"] * 100.0, 2)
+        delta_b12 = round(f1_b12_pct - r2_f1, 2) if r2_f1 is not None else None
+        delta_bee = round(f1_bee_pct - r2_f1, 2) if r2_f1 is not None else None
+        gold_out[eval_name] = {
+            "lang": lang,
+            "modular_v4": m,
+            "f1_pct": f1_pct,
+            "r2_f1": r2_f1,
+            "delta_f1_pct": round(f1_pct - r2_f1, 2) if r2_f1 is not None else None,
+            "r2_modeB_apples_to_apples": {
+                "r2_thresh": r2_th,
+                "r2_f1_pct": r2_f1,
+                "f1_l12_pct": f1_b12_pct,
+                "f1_ee_pct": f1_bee_pct,
+                "delta_l12_pp": delta_b12,
+                "delta_ee_pp": delta_bee,
+            },
+        }
+        print(
+            f"  {eval_name:12s} ({lang}): ship_EE P={m['p']:.4f} R={m['r']:.4f} F1={f1_pct:5.2f}% (ee={m['early_exit_pct']:.1f}%) "
+            f"| modeB@r2_th L12={f1_b12_pct:5.2f}% ({delta_b12:+.2f}pp) EE={f1_bee_pct:5.2f}% ({delta_bee:+.2f}pp) vs R2={r2_f1}%",
+            flush=True,
+        )
 
     base_gz = {
         "loNoEmbRawMb": round(lo_dst.stat().st_size / (1024 * 1024), 2),

@@ -2,7 +2,7 @@
 
 This repository holds the 12-language on-device fixed-phrase (multiword expression) detector used by Contauri (`en`, `es`, `ca`, `fr`, `de`, `it`, `pt`, `nl`, `pl`, `sv`, `ru`, `uk`).
 
-## Architecture (`v7` modular packs)
+## Architecture (`v8` modular packs)
 
 `UnifiedMweV4` runs a shared encoder (`jhu-clsp/mmBERT-small`, 12 layers, `SEQ_LEN=64`) split into one base pack and one pack per language. A learner downloads only the base pack and the languages they read.
 
@@ -17,52 +17,55 @@ This repository holds the 12-language on-device fixed-phrase (multiword expressi
    - `stage1.bin` (`MWE1` v1, single language slice): memory-mapped Stage 1 lexicon supporting contiguous tries, English slot templates, separable/particle verbs, reflexive verbs, flexible 2-3 token frames, Slavic allomorphs, Romance enclitic infinitives, and `l'/s'/m'/t'` clitic stripping. Blocked hits never consume neural candidate slots (`MAX_CANDS = 16`), and `fast_path` hits bypass the cap.
    - `thresholds.json`: schema v7 per-language `s1_th`, `ov_th`, `use_ov` values sourced from [config/thresholds.json](config/thresholds.json), plus matching `compat_id`.
 
-## Per-language pack sizes and Gold metrics (`v7`)
+## Per-language pack sizes and Gold metrics (`v8`)
 
-Gold metrics are evaluated at the shipped real-book precision thresholds from [config/thresholds.json](config/thresholds.json) against the held-out R2 FP32 full-vocab reference (`modular_eval_report.json`). `extraOovPct` measures extra OOV tokens on held-out eval texts relative to the full 64k vocabulary.
+`Ship EE` reports the actual on-device configuration from [config/thresholds.json](config/thresholds.json) with `L4` early exit enabled (`tau = 2.5`, `ov_max = 0.25`). The last three columns compare `v8` apples-to-apples against the full-vocab FP32 R2 reference (`modeB`, `use_ov = true`, `ov_th = max(r2_th, 2.5)`) at R2's F1-optimal threshold.
 
-| Lang | Archive (`gz`) | Delta `emb.bin` raw (`vocab`) | `stage1.bin` raw | `extraOovPct` | Gold P | Gold R | Gold F1 | R2 F1 | Delta | `s1_th` | `ov_th` |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `en` | `3.39 MB` | `2.66 MB` (`12,701`) | `2.62 MB` | `0.946%` | `0.8313` (`en_teacher`) | `0.5897` | `0.6900` | `75.3%` | `-6.30 pp` | `1.5` | Off |
-| `es` | `3.27 MB` | `2.76 MB` (`13,155`) | `2.39 MB` | `1.066%` | `0.7879` | `0.4815` | `0.5977` | `66.2%` | `-6.43 pp` | `1.0` | Off |
-| `ca` | `1.54 MB` | `1.58 MB` (`7,547`) | `0.26 MB` | `0.889%` | `0.7619` | `0.5161` | `0.6154` | `64.6%` | `-3.06 pp` | `2.0` | Off |
-| `fr` | `4.67 MB` | `2.98 MB` (`14,189`) | `6.43 MB` | `0.473%` | `0.5714` | `0.4066` | `0.4752` | `50.5%` | `-2.98 pp` | `1.5` | Off |
-| `de` | `2.45 MB` | `1.97 MB` (`9,369`) | `2.06 MB` | `1.278%` | `0.8043` | `0.4933` | `0.6116` | `71.2%` | `-10.04 pp` | `1.0` | Off |
-| `it` | `2.11 MB` | `1.83 MB` (`8,730`) | `1.34 MB` | `0.925%` | `0.7576` | `0.5906` | `0.6637` | `68.6%` | `-2.23 pp` | `1.5` | `3.0` |
-| `pt` | `2.60 MB` | `2.33 MB` (`11,103`) | `1.40 MB` | `0.881%` | `0.9079` (`pt_teacher`) | `0.4694` | `0.6188` | `69.5%` | `-7.62 pp` | `2.5` | Off |
-| `nl` | `1.66 MB` | `1.53 MB` (`7,280`) | `0.75 MB` | `1.582%` | `0.8000` (`nl_teacher`) | `0.5000` | `0.6154` | `67.1%` | `-5.56 pp` | `1.0` | `3.0` |
-| `pl` | `1.82 MB` | `1.14 MB` (`5,455`) | `2.65 MB` | `1.859%` | `0.8493` | `0.5905` | `0.6966` | `73.3%` | `-3.64 pp` | `1.0` | `3.0` |
-| `sv` | `1.29 MB` | `1.23 MB` (`5,879`) | `0.46 MB` | `0.503%` | `0.7176` | `0.6131` | `0.6612` | `66.8%` | `-0.68 pp` | `1.5` | `3.0` |
-| `ru` | `2.69 MB` | `1.65 MB` (`7,863`) | `4.52 MB` | `0.478%` | `0.8361` | `0.5484` | `0.6623` | `68.7%` | `-2.47 pp` | `1.0` | `3.0` |
-| `uk` | `1.14 MB` | `1.10 MB` (`5,224`) | `0.48 MB` | `0.372%` | `0.7397` | `0.7826` | `0.7606` | `78.0%` | `-1.94 pp` | `1.0` | `2.5` |
+| Lang | Archive (`gz`) | Delta `emb.bin` (`vocab`) | `stage1.bin` raw | `extraOovPct` | Ship EE P / R / F1 (`ee%`) | `modeB@r2_th` L12 / EE | R2 F1 (`dL12` / `dEE`) | `s1_th` | `ov_th` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `en` | `3.39 MB` | `2.66 MB` (`12,701`) | `2.62 MB` | `0.946%` | `0.8506` / `0.6325` / `72.55%` (`73.2%`) (`en_teacher`) | `73.68%` / `73.13%` | `75.3%` (`-1.62` / `-2.17 pp`) | `1.5` | Off |
+| `es` | `3.27 MB` | `2.76 MB` (`13,155`) | `2.39 MB` | `1.066%` | `0.7670` / `0.4877` / `59.62%` (`70.6%`) | `65.29%` / `62.50%` | `66.2%` (`-0.91` / `-3.70 pp`) | `1.0` | Off |
+| `ca` | `1.54 MB` | `1.58 MB` (`7,547`) | `0.26 MB` | `0.889%` | `0.7387` / `0.5290` / `61.65%` (`72.9%`) | `66.21%` / `63.04%` | `64.6%` (`+1.61` / `-1.56 pp`) | `2.0` | Off |
+| `fr` | `4.67 MB` | `2.98 MB` (`14,189`) | `6.43 MB` | `0.473%` | `0.5739` / `0.4108` / `47.88%` (`78.5%`) | `49.72%` / `49.26%` | `50.5%` (`-0.78` / `-1.24 pp`) | `1.5` | Off |
+| `de` | `2.45 MB` | `1.97 MB` (`9,369`) | `2.06 MB` | `1.278%` | `0.8043` / `0.4933` / `61.16%` (`65.0%`) | `71.64%` / `69.23%` | `71.2%` (`+0.44` / `-1.97 pp`) | `1.0` | Off |
+| `it` | `2.11 MB` | `1.83 MB` (`8,730`) | `1.34 MB` | `0.925%` | `0.7333` / `0.6063` / `66.38%` (`61.1%`) | `68.85%` / `68.03%` | `68.6%` (`+0.25` / `-0.57 pp`) | `1.5` | `3.0` |
+| `pt` | `2.60 MB` | `2.33 MB` (`11,103`) | `1.40 MB` | `0.881%` | `0.8659` / `0.4830` / `62.01%` (`76.5%`) (`pt_teacher`) | `68.68%` / `66.14%` | `69.5%` (`-0.82` / `-3.36 pp`) | `2.5` | Off |
+| `nl` | `1.66 MB` | `1.53 MB` (`7,280`) | `0.75 MB` | `1.582%` | `0.8077` / `0.5250` / `63.64%` (`64.6%`) (`nl_teacher`) | `66.67%` / `66.19%` | `67.1%` (`-0.43` / `-0.91 pp`) | `1.0` | `3.0` |
+| `pl` | `1.82 MB` | `1.14 MB` (`5,455`) | `2.65 MB` | `1.859%` | `0.8243` / `0.5810` / `68.16%` (`61.5%`) | `72.34%` / `70.97%` | `73.3%` (`-0.96` / `-2.33 pp`) | `1.0` | `3.0` |
+| `sv` | `1.29 MB` | `1.23 MB` (`5,879`) | `0.46 MB` | `0.503%` | `0.7022` / `0.6281` / `66.31%` (`64.4%`) | `65.65%` / `65.66%` | `66.8%` (`-1.15` / `-1.14 pp`) | `1.5` | `3.0` |
+| `ru` | `2.69 MB` | `1.65 MB` (`7,863`) | `4.52 MB` | `0.478%` | `0.8413` / `0.5699` / `67.95%` (`52.5%`) | `66.67%` / `67.47%` | `68.7%` (`-2.03` / `-1.23 pp`) | `1.0` | `3.0` |
+| `uk` | `1.14 MB` | `1.10 MB` (`5,224`) | `0.48 MB` | `0.372%` | `0.7200` / `0.7826` / `75.00%` (`69.0%`) | `76.06%` / `75.00%` | `78.0%` (`-1.94` / `-3.00 pp`) | `1.0` | `2.5` |
 
-On the noisy `en` test split (same threshold `1.5`), `v7` scored `P=0.2170`, `R=0.4015`, `F1=0.2817` (`R2=27.4%`, `+0.77 pp`). All 12 real-language Gold sets currently trail the full-vocab FP32 R2 reference (`-0.68 pp` to `-10.04 pp`).
+On the noisy `en` test split (threshold `1.5`), `v8` `ship_EE` scored `P=0.2068`, `R=0.4015`, `F1=27.30%` (`ee=70.8%`), and `modeB@r2_th` scored `28.09%` (`+0.69 pp`) at `L12` and `26.89%` (`-0.51 pp`) with early exit versus `R2=27.4%`.
 
-## Verification summary (`v7`)
+Apples-to-apples against FP32 R2 `modeB`, `L12` quantization + INT4 delta embeddings stay within `-2.03 pp` to `+1.61 pp` across all 13 sets (beating R2 on `ca`, `en`, `de`, and `it`). The larger gap in `Ship EE` comes from intentionally raising `s1_th` and turning `use_ov` off on high-coverage languages to favor real-book precision.
 
-- **Parity fixture (`44` rows: `36` real-book rows across 12 languages plus `8` stress rows covering `> 48` words, `> 62` BPE subwords with active Stage 1, `> 16` Stage 1 hits including `fast_path`, and NFD Unicode):** `44/44` core+delta `EMB4` matches (sampled across blocks `0`, `1`, `6`, `11`), `44/44` Stage 1 matches, `44/44` phrase matches locally with `ai-edge-litert==2.4.1`, `0` mismatches.
-- **Neural execution split (`metrics.json`):** `38` neural rows and `6` skipped rows (no active non-blocked, non-fast-path Stage 1 hits and `use_ov = false`), `42.1%` `L4` early-exit rate among neural rows.
-- **Host CPU latency on neural rows (XNNPACK, `ai-edge-litert==2.4.1`, `metrics.json`):** `15.12 ms` p50, `15.57 ms` p95.
-- **FP32 to modular LiteRT parity (`304` `dev_gen` candidates):** `pearson_r_12 = 0.9951`, `pearson_r_4 = 0.99716`, `mae_12 = 0.4951`.
+## Verification summary (`v8`)
+
+- **Parity fixture (`46` rows: `36` real-book rows across 12 languages plus `10` stress rows covering `> 48` words, `> 62` BPE subwords with active Stage 1, `> 16` hits, NFD Unicode, `is_blocked` filtering, and post-16 `fast_path` overflow):** `46/46` core+delta `EMB4` matches (sampled across blocks `0`, `1`, `6`, `11` plus direct `UNK=3` and `999999` fallback), `46/46` Stage 1 matches, `46/46` phrase matches locally with `ai-edge-litert==2.4.1`, `0` mismatches.
+- **Neural execution split (`metrics.json`):** `40` neural rows and `6` skipped rows, `40.0%` `L4` early-exit rate among neural rows.
+- **Host CPU latency on neural rows (XNNPACK, `ai-edge-litert==2.4.1`, `metrics.json`):** `14.84 ms` p50, `15.48 ms` p95.
+- **FP32 to modular LiteRT parity (`134` `dev_gen` candidates after `is_blocked`/`is_fast_path` filtering):** `pearson_r_12 = 0.98757`, `pearson_r_4 = 0.99005`, `mae_12 = 0.3973`.
 
 Run unit tests and syntax checks:
 
 ```sh
+python3 -m pip install numpy==2.5.5
 python3 -m unittest discover -s tests -v
 python3 -m py_compile train/*.py tool/*.py
 shellcheck tool/publish-model-pack.sh
 ```
 
-Verify unpacked modular `v7` release directories without PyTorch (using the pinned CI environment `ai-edge-litert==2.4.1 numpy==2.5.5`). GitHub Actions runs `--strict-parity --max-mismatches 4` to allow up to 4 verified borderline XNNPACK x86_64 vs ARM64 rounding flips across 44 rows. Any `emb4`, `stage1`, or non-borderline phrase mismatch fails immediately.
+Verify unpacked modular `v8` release directories without PyTorch (using the pinned CI environment `ai-edge-litert==2.4.1 numpy==2.5.5`). GitHub Actions runs `--strict-parity --max-mismatches 4`: a mismatch counts as borderline only if every Stage 1 diff is within `--borderline-margin` (`0.35`) of `s1_th`, every open-vocab diff flips within a `+-0.35` logit envelope of the decoder, or running the alternate `L4`/`L12` branch reproduces the expected spans identically. Any `emb4`, `stage1`, dropped/extra `fast_path`, or non-borderline phrase mismatch fails immediately.
 
 ```sh
 python3 tool/verify-release-pack.py \
   --base-dir path/to/base \
   --langs-dir path/to/lang \
   --fixture path/to/parity_fixture.json \
-  --base-archive path/to/contauri-mwe-base-v7.tar.gz \
+  --base-archive path/to/contauri-mwe-base-v8.tar.gz \
   --lang-archives-dir path/to/archives \
-  --version v7 \
+  --version v8 \
   --check-thresholds config/thresholds.json \
   --strict-parity \
   --max-mismatches 0

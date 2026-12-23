@@ -272,6 +272,126 @@ def encode_tensors(row: dict, s1_hits: list[dict]) -> tuple[list, list[dict], li
     return [ids_arr, attn_arr, wpm, word_valid, cand_mean, cand_start, cand_end, cand_ctx, cand_bin, cand_struct], vh, fast_path_hits
 
 
+def _decode_row_phrases(
+    fp_hits: list[dict],
+    vh: list[dict],
+    kept: list[int],
+    tok_use,
+    pair_use,
+    cand_use,
+    cfg: dict,
+) -> tuple[list[list[int]], dict[tuple[int, ...], float]]:
+    import numpy as np
+
+    pool = [{"token_ids": h["token_ids"], "score": 100.0} for h in fp_hits]
+    s1_keys: set[tuple[int, ...]] = {tuple(h["token_ids"]) for h in fp_hits}
+    cand_logit_by_span: dict[tuple[int, ...], float] = {}
+    for i, h in enumerate(vh):
+        tup = tuple(h["token_ids"])
+        s1_keys.add(tup)
+        sc = float(cand_use[0, i])
+        cand_logit_by_span[tup] = sc
+        if sc >= float(cfg["s1_th"]):
+            pool.append({"token_ids": h["token_ids"], "score": sc})
+    if cfg["use_ov"]:
+        n = len(kept)
+        tp = sigmoid(tok_use[0, :n, 0]).tolist()
+        pp = sigmoid(pair_use[0, :n, :n]).tolist()
+        for sp in decode_fixed_phrases(tp, pp, kept, 0.5, 0.5):
+            tup = tuple(sp)
+            if tup in s1_keys:
+                continue
+            wis = [kept.index(x) for x in sp if x in kept]
+            sc = float(np.mean([tok_use[0, w, 0] for w in wis])) if wis else 0.0
+            if sc >= float(cfg["ov_th"]):
+                pool.append({"token_ids": sp, "score": sc})
+    return sorted(sorted(c["token_ids"]) for c in dedup_by_score(pool)), cand_logit_by_span
+
+
+def _ov_envelope_spans(
+    tok_use,
+    pair_use,
+    kept: list[int],
+    s1_keys: set[tuple[int, ...]],
+    ov_th: float,
+    delta: float,
+) -> set[tuple[int, ...]]:
+    import numpy as np
+
+    n = len(kept)
+    tok_shifted = tok_use[0, :n, 0] + delta
+    pair_shifted = pair_use[0, :n, :n] + delta
+    tp = sigmoid(tok_shifted).tolist()
+    pp = sigmoid(pair_shifted).tolist()
+    out: set[tuple[int, ...]] = set()
+    for sp in decode_fixed_phrases(tp, pp, kept, 0.5, 0.5):
+        tup = tuple(sorted(sp))
+        if tup in s1_keys:
+            continue
+        wis = [kept.index(x) for x in sp if x in kept]
+        sc = float(np.mean([tok_shifted[w] for w in wis])) if wis else 0.0
+        if sc >= ov_th:
+            out.add(tup)
+    return out
+
+
+def classify_phrase_mismatch(
+    got_phrases: list[list[int]],
+    exp_phrases: list[list[int]],
+    cand_logit_by_span: dict[tuple[int, ...], float],
+    s1_keys: set[tuple[int, ...]],
+    kept: list[int],
+    tok_use,
+    pair_use,
+    cfg: dict,
+    borderline_margin: float,
+    alt_phrases: list[list[int]] | None = None,
+) -> dict:
+    """Classify a phrase mismatch as borderline only if verified by logit margin, +-margin OV envelope, or exact L4/L12 flip."""
+    got_set = {tuple(sorted(sp)) for sp in got_phrases}
+    exp_set = {tuple(sorted(sp)) for sp in exp_phrases}
+    diff_spans = got_set ^ exp_set
+    span_margins: dict[str, float] = {}
+
+    if alt_phrases is not None and sorted(sorted(sp) for sp in alt_phrases) == sorted(sorted(sp) for sp in exp_phrases):
+        return {"borderline": True, "reason": "l4_exit_flip", "margins": span_margins}
+
+    if not diff_spans or tok_use is None:
+        return {"borderline": False, "reason": "non_borderline", "margins": span_margins}
+
+    ov_hi: set[tuple[int, ...]] | None = None
+    ov_lo: set[tuple[int, ...]] | None = None
+    all_ok = True
+    for sp in sorted(diff_spans):
+        if sp in cand_logit_by_span:
+            m = cand_logit_by_span[sp] - float(cfg["s1_th"])
+            span_margins[str(list(sp))] = round(m, 4)
+            if abs(m) > borderline_margin:
+                all_ok = False
+        elif sp in s1_keys:
+            # Dropped or extra fast_path span is never borderline.
+            all_ok = False
+        elif cfg["use_ov"] and pair_use is not None:
+            if ov_hi is None or ov_lo is None:
+                ov_hi = _ov_envelope_spans(tok_use, pair_use, kept, s1_keys, float(cfg["ov_th"]), +borderline_margin)
+                ov_lo = _ov_envelope_spans(tok_use, pair_use, kept, s1_keys, float(cfg["ov_th"]), -borderline_margin)
+            if sp in got_set:
+                ok = (sp not in ov_lo) or (sp not in ov_hi)
+            else:
+                ok = (sp in ov_lo) or (sp in ov_hi)
+            span_margins[str(list(sp))] = round(borderline_margin if ok else 1.0, 4)
+            if not ok:
+                all_ok = False
+        else:
+            all_ok = False
+
+    return {
+        "borderline": all_ok,
+        "reason": "threshold_margin" if all_ok else "non_borderline",
+        "margins": span_margins,
+    }
+
+
 def main() -> int:
     import numpy as np
     from ai_edge_litert.interpreter import Interpreter
@@ -282,7 +402,7 @@ def main() -> int:
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--base-archive", type=Path)
     parser.add_argument("--lang-archives-dir", type=Path)
-    parser.add_argument("--version", default="v7")
+    parser.add_argument("--version", default="v8")
     parser.add_argument("--max-base-mb", type=float, default=28.0)
     parser.add_argument("--max-lang-mb", type=float, default=5.5)
     parser.add_argument("--check-thresholds", type=Path)
@@ -309,6 +429,10 @@ def main() -> int:
         raise ValueError(f"Expected base_config schema_version {SCHEMA_VERSION}, got {base_cfg.get('schema_version')}")
     if base_cfg.get("hidden_size") != HIDDEN_SIZE:
         raise ValueError(f"Expected hidden_size {HIDDEN_SIZE}, got {base_cfg.get('hidden_size')}")
+    if base_cfg.get("languages") != list(ALL_12):
+        raise ValueError(f"Expected base_config languages {list(ALL_12)}, got {base_cfg.get('languages')}")
+    if base_cfg.get("model_version") != args.version:
+        raise ValueError(f"Expected base_config model_version {args.version}, got {base_cfg.get('model_version')}")
 
     lo_path = args.base_dir / "mwe_v4_L0_L4_noemb_int8.tflite"
     core_emb_path = args.base_dir / "emb_core.bin"
@@ -320,7 +444,11 @@ def main() -> int:
     core_emb_info = verify_emb4_bytes(core_emb_raw)
     if core_emb_info["hiddenSize"] != HIDDEN_SIZE:
         raise ValueError(f"emb_core.bin hiddenSize {core_emb_info['hiddenSize']} != {HIDDEN_SIZE}")
+    if core_emb_info["blockSize"] != 32:
+        raise ValueError(f"emb_core.bin blockSize {core_emb_info['blockSize']} != 32")
     core_emb = Emb4Reader(core_emb_raw)
+    if core_emb.token_ids[core_emb.unk_row_idx] != 3:
+        raise ValueError(f"emb_core.bin UNK row points to token {core_emb.token_ids[core_emb.unk_row_idx]}, expected 3")
 
     mbpe_info = verify_mbpe_binary(args.base_dir / "mwe_bpe.bin")
 
@@ -366,7 +494,12 @@ def main() -> int:
         emb_info = verify_emb4_bytes(emb_raw)
         if emb_info["hiddenSize"] != HIDDEN_SIZE:
             raise ValueError(f"{lang} EMB4 hiddenSize {emb_info['hiddenSize']} != {HIDDEN_SIZE}")
-        emb_readers[lang] = Emb4Reader(emb_raw)
+        if emb_info["blockSize"] != 32:
+            raise ValueError(f"{lang} EMB4 blockSize {emb_info['blockSize']} != 32")
+        emb_reader_l = Emb4Reader(emb_raw)
+        if emb_reader_l.token_ids[emb_reader_l.unk_row_idx] != 3:
+            raise ValueError(f"{lang} EMB4 UNK row points to token {emb_reader_l.token_ids[emb_reader_l.unk_row_idx]}, expected 3")
+        emb_readers[lang] = emb_reader_l
 
         s1_path = ldir / "stage1.bin"
         s1_info = verify_mwe1_bytes(s1_path.read_bytes())
@@ -490,67 +623,46 @@ def main() -> int:
                 cand_use = np.asarray(hi.get_tensor(hi_out["cand"]))
             neural_lats.append((time.perf_counter() - t0) * 1000.0)
 
-            pool = [{"token_ids": h["token_ids"], "score": 100.0} for h in fp_hits]
-            for i, h in enumerate(vh):
-                tup = tuple(h["token_ids"])
-                s1_keys.add(tup)
-                sc = float(cand_use[0, i])
-                cand_logit_by_span[tup] = sc
-                if sc >= float(cfg["s1_th"]):
-                    pool.append({"token_ids": h["token_ids"], "score": sc})
-            if cfg["use_ov"]:
-                n = len(kept)
-                tp = sigmoid(tok_use[0, :n, 0]).tolist()
-                pp = sigmoid(pair_use[0, :n, :n]).tolist()
-                for sp in decode_fixed_phrases(tp, pp, kept, 0.5, 0.5):
-                    tup = tuple(sp)
-                    if tup in s1_keys:
-                        continue
-                    wis = [kept.index(x) for x in sp if x in kept]
-                    sc = float(np.mean([tok_use[0, w, 0] for w in wis])) if wis else 0.0
-                    if sc >= float(cfg["ov_th"]):
-                        pool.append({"token_ids": sp, "score": sc})
-            got_phrases = sorted(sorted(c["token_ids"]) for c in dedup_by_score(pool))
+            got_phrases, cand_logit_by_span = _decode_row_phrases(
+                fp_hits, vh, kept, tok_use, pair_use, cand_use, cfg
+            )
 
         exp_phrases = sorted(sorted(int(x) for x in sp) for sp in row["phrases"])
         if got_phrases == exp_phrases:
             phrase_matches += 1
         else:
-            diff_spans = {tuple(sp) for sp in got_phrases} ^ {tuple(sp) for sp in exp_phrases}
-            span_margins: dict[str, float] = {}
-            all_spans_borderline = bool(diff_spans) and tok_use is not None
-            for sp in diff_spans:
-                if sp in cand_logit_by_span:
-                    m = cand_logit_by_span[sp] - float(cfg["s1_th"])
-                    span_margins[str(list(sp))] = round(m, 4)
-                    if abs(m) > args.borderline_margin:
-                        all_spans_borderline = False
-                elif cfg["use_ov"] and sp not in s1_keys and tok_use is not None and pair_use is not None:
-                    wis = [kept.index(x) for x in sp if x in kept]
-                    if not wis:
-                        all_spans_borderline = False
-                        continue
-                    mean_tok = float(np.mean([tok_use[0, w, 0] for w in wis]))
-                    ov_m = mean_tok - float(cfg["ov_th"])
-                    nbrs = [w for w in range(max(0, min(wis) - 1), min(len(kept), max(wis) + 2))]
-                    tok_near = min(abs(float(tok_use[0, w, 0])) for w in nbrs)
-                    pair_near = min(
-                        (abs(float(pair_use[0, a, b])) for a in wis for b in nbrs if a != b),
-                        default=99.0,
-                    )
-                    span_margins[str(list(sp))] = round(min(abs(ov_m), tok_near, pair_near), 4)
-                    if min(abs(ov_m), tok_near, pair_near) > args.borderline_margin:
-                        all_spans_borderline = False
+            alt_phrases = None
+            if l4_exit_borderline and tok_use is not None:
+                if do_exit:
+                    for idx, arr in zip(hi_in, [h4] + tens[1:]):
+                        hi.set_tensor(idx, arr)
+                    hi.invoke()
+                    alt_t = np.asarray(hi.get_tensor(hi_out["tok"]))
+                    alt_p = np.asarray(hi.get_tensor(hi_out["pair"]))
+                    alt_c = np.asarray(hi.get_tensor(hi_out["cand"]))
                 else:
-                    all_spans_borderline = False
-            is_borderline = bool(all_spans_borderline or l4_exit_borderline)
-            reason = "threshold_margin" if all_spans_borderline else ("l4_exit_borderline" if l4_exit_borderline else "non_borderline")
+                    alt_t, alt_p, alt_c = t4, p4, c4
+                alt_phrases, _ = _decode_row_phrases(
+                    fp_hits, vh, kept, alt_t, alt_p, alt_c, cfg
+                )
+            verdict = classify_phrase_mismatch(
+                got_phrases=got_phrases,
+                exp_phrases=exp_phrases,
+                cand_logit_by_span=cand_logit_by_span,
+                s1_keys=s1_keys,
+                kept=kept,
+                tok_use=tok_use,
+                pair_use=pair_use,
+                cfg=cfg,
+                borderline_margin=args.borderline_margin,
+                alt_phrases=alt_phrases,
+            )
             mismatches.append({
                 "kind": "phrases",
                 "lang": lang,
-                "borderline": is_borderline,
-                "reason": reason,
-                "margins": span_margins,
+                "borderline": verdict["borderline"],
+                "reason": verdict["reason"],
+                "margins": verdict["margins"],
                 "expected": exp_phrases,
                 "actual": got_phrases,
                 "text": row["text"],
