@@ -422,6 +422,36 @@ class TestStage1Emb4MbpeAndConfig(unittest.TestCase):
         )
         self.assertFalse(v11["borderline"])
 
+    def test_cyrillic_only_acute_stripping_and_curly_apostrophes(self) -> None:
+        self.assertEqual(norm_word("поча\u0301ти"), "почати")
+        self.assertEqual(norm_word("приве\u0301т"), "привет")
+        self.assertEqual(norm_word("cafe\u0301"), "café")
+        self.assertEqual(norm_word("si\u0301"), "sí")
+        self.assertEqual(norm_word("da\u0301"), "dá")
+        self.assertEqual(norm_word("can\u2019t"), "can't")
+        self.assertEqual(norm_word("d\u2018accord"), "d'accord")
+
+    def test_pt_conjugated_hyphenated_and_es_gerund_enclitics(self) -> None:
+        lex_pt = {
+            "contiguous": [{"tokens": ["deu", "conta"], "tier": "idiomatic", "canonical": "deu conta", "idiom_ratio": 0.9}],
+            "separable_frames": [], "slot_templates": [], "reflexive_frames": [], "flex_frames": [],
+        }
+        lex_es = {
+            "contiguous": [{"tokens": ["dar", "cuenta"], "tier": "idiomatic", "canonical": "dar cuenta", "idiom_ratio": 0.9}],
+            "separable_frames": [], "slot_templates": [], "reflexive_frames": [], "flex_frames": [],
+        }
+        sl_pt = compile_language_slice("pt", lex_pt, {}, set(), set(), FLEX_REVERSIBLE_LANGS)
+        sl_es = compile_language_slice("es", lex_es, {"dando": ["dar"]}, set(), set(), FLEX_REVERSIBLE_LANGS)
+        with tempfile.TemporaryDirectory() as tmp:
+            p_pt = Path(tmp) / "pt.bin"
+            p_es = Path(tmp) / "es.bin"
+            write_mwe1_bundle(p_pt, {"pt": sl_pt})
+            write_mwe1_bundle(p_es, {"es": sl_es})
+            pt_m = BinaryStage1Matcher("pt", Mwe1Reader(p_pt).slice_for("pt"))
+            es_m = BinaryStage1Matcher("es", Mwe1Reader(p_es).slice_for("es"))
+            self.assertEqual(len(pt_m.match_tokens(tokenize_surface("Ela deu-se conta"))), 1)
+            self.assertEqual(len(es_m.match_tokens(tokenize_surface("dándose cuenta"))), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,13 @@ from __future__ import annotations
 
 import bisect
 import struct
+import unicodedata
 from pathlib import Path
+
+
+def _strip_all_acute(text: str) -> str:
+    d = unicodedata.normalize("NFD", text)
+    return unicodedata.normalize("NFC", "".join(ch for ch in d if ch != "\u0301"))
 
 MWE1_MAGIC = b"MWE1"
 MWE1_VERSION = 1
@@ -372,13 +378,14 @@ def compile_language_slice(
             node = nxt
         cn = str(e.get("canonical", ""))
         cn_low = cn.lower()
+        cn_stripped = _strip_all_acute(cn_low)
         tcode = TIER_TO_CODE.get(str(e["tier"]), 5)
         flags = tcode
         if e.get("is_basic_motion"):
             flags |= FLAG_BASIC_MOTION
-        if cn_low in aa_b:
+        if cn_low in aa_b or cn_stripped in aa_b:
             flags |= FLAG_FAST_PATH
-        if cn_low in bl_active:
+        if cn_low in bl_active or cn_stripped in bl_active:
             flags |= FLAG_BLOCKED
         ratio_u16 = pack_ratio(e.get("idiom_ratio", 0.0))
         prev_idx = node_entry[node]

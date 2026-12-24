@@ -93,7 +93,7 @@ SKIP_MWE_POS = {"name", "character", "symbol", "punct", "proverb", "abbrev", "nu
 SKIP_FORM_TAGS = {
     "table-tags", "inflection-template", "class", "romanization", "canonical",
     "hyphenation", "archaic", "obsolete", "misspelling", "letter", "nonstandard",
-    "eye-dialect", "rare", "alternative", "dated", "abbreviation",
+    "eye-dialect", "rare", "alternative", "dated", "abbreviation", "auxiliary",
 }
 STALE_SENSE_TAGS = {"archaic", "obsolete", "historical", "rare"}
 IDIOM_TAGS = {"idiomatic", "figurative", "set phrase", "slang", "fixed", "locución", "locution", "idiom", "modismo", "locuzione"}
@@ -158,11 +158,99 @@ UK_PARL_BOILERPLATE = {
 UK_NOISE_HEADS = {"я", "ти", "він", "вона", "воно", "ми", "ви", "вони", "а", "і", "та", "й", "але"}
 REFL_HEAD_MARKERS = {"de": "sich", "nl": "zich", "sv": "sig", "es": "se", "ca": "se", "fr": "se", "it": "si", "pt": "se", "pl": "się"}
 
+STRICT_FUNCTION_WORDS = {
+    "en": {
+        "a", "an", "the", "in", "on", "at", "by", "to", "of", "for", "as", "or", "and", "but",
+        "if", "so", "no", "not", "up", "out", "off", "my", "me", "we", "us", "he", "it", "its",
+        "his", "her", "our", "you", "they", "them", "this", "that", "these", "those", "who",
+        "what", "which", "with", "from", "into", "over", "under", "about", "than", "then",
+        "when", "where", "while", "after", "before", "one", "ones", "d", "m", "s", "t", "ve",
+        "ll", "re",
+    },
+    "es": {
+        "de", "la", "el", "los", "las", "un", "una", "unos", "unas", "y", "o", "ni", "en", "con",
+        "sin", "por", "para", "sobre", "entre", "bajo", "hacia", "hasta", "desde", "ante",
+        "tras", "como", "que", "se", "te", "me", "nos", "os", "lo", "le", "les", "mi", "tu",
+        "su", "sus", "si", "no", "nada", "uno", "este", "esta", "estos", "estas", "ese", "esa",
+        "eso",
+    },
+    "fr": {
+        "le", "la", "les", "un", "une", "des", "de", "du", "au", "aux", "en", "dans", "sur",
+        "sous", "par", "pour", "avec", "sans", "vers", "chez", "entre", "et", "ou", "ni",
+        "mais", "car", "si", "que", "qui", "dont", "où", "ne", "pas", "je", "tu", "il", "elle",
+        "on", "nous", "vous", "ils", "elles", "me", "te", "se", "lui", "leur", "y", "ce",
+        "cet", "cette", "ces", "mon", "ton", "son", "ma", "ta", "sa", "mes", "tes", "ses",
+        "notre", "votre", "nos", "vos",
+    },
+    "de": {
+        "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer",
+        "eines", "und", "oder", "aber", "denn", "wenn", "weil", "dass", "ob", "als", "wie",
+        "zu", "in", "an", "auf", "aus", "bei", "mit", "nach", "von", "vor", "für", "über",
+        "unter", "durch", "gegen", "ohne", "um", "bis", "seit", "ich", "du", "er", "sie", "es",
+        "wir", "ihr", "mich", "dich", "sich", "uns", "euch", "mir", "dir", "ihm", "ihnen",
+        "mein", "meine", "dein", "deine", "sein", "seine", "ihr", "ihre", "unser", "euer",
+        "nicht", "kein", "keine", "paar", "lang", "laut", "dank", "trotz", "nahe",
+    },
+    "it": {
+        "il", "lo", "la", "i", "gli", "le", "un", "uno", "una", "di", "a", "da", "in", "con",
+        "su", "per", "tra", "fra", "e", "o", "ma", "se", "che", "chi", "cui", "non", "mi",
+        "ti", "si", "ci", "vi", "ne", "li", "mio", "tuo", "suo", "questo", "quello", "dove",
+        "entro", "meno", "punto", "salvo",
+    },
+    "pt": {
+        "o", "a", "os", "as", "um", "uma", "uns", "umas", "de", "do", "da", "dos", "das", "em",
+        "no", "na", "nos", "nas", "por", "pelo", "pela", "para", "com", "sem", "sobre", "entre",
+        "sob", "até", "desde", "após", "e", "ou", "mas", "nem", "se", "que", "quem", "como",
+        "não", "me", "te", "lhe", "nos", "vos", "meu", "minha", "teu", "tua", "seu", "sua",
+        "suas", "este", "esta", "esse", "essa", "isso", "isto", "nada", "caso",
+    },
+    "ca": {
+        "el", "la", "els", "les", "un", "una", "uns", "unes", "de", "del", "dels", "a", "al",
+        "als", "en", "amb", "sense", "per", "sobre", "entre", "sota", "cap", "i", "o", "ni",
+        "però", "si", "que", "qui", "no", "em", "et", "es", "ens", "us", "me", "te", "se",
+        "ho", "hi", "meu", "teu", "seu", "ses",
+    },
+    "nl": {
+        "de", "het", "een", "in", "op", "aan", "bij", "met", "voor", "van", "uit", "naar",
+        "door", "over", "onder", "tussen", "zonder", "tegen", "om", "tot", "te", "en", "of",
+        "maar", "want", "dat", "als", "toen", "niet", "geen", "ik", "je", "jij", "hij", "zij",
+        "ze", "wij", "we", "jullie", "me", "hem", "haar", "ons", "hun", "mijn", "jouw", "zijn",
+        "meer", "min", "plus", "weer", "rond",
+    },
+    "sv": {
+        "en", "ett", "den", "det", "de", "i", "på", "till", "av", "med", "för", "om", "från",
+        "åt", "vid", "över", "under", "utan", "genom", "och", "eller", "men", "att", "som",
+        "när", "inte", "jag", "du", "han", "hon", "vi", "ni", "mig", "dig", "sig", "oss", "er",
+        "min", "din", "sin", "sitt",
+    },
+    "pl": {
+        "w", "we", "z", "ze", "na", "do", "od", "po", "za", "o", "u", "przy", "przed", "pod",
+        "nad", "przez", "bez", "dla", "i", "a", "ale", "lub", "albo", "czy", "że", "bo", "gdy",
+        "jeśli", "jak", "nie", "się", "ja", "ty", "on", "ona", "ono", "my", "wy", "oni", "one",
+        "ten", "ta", "to", "mój", "twój", "swój", "by", "je",
+    },
+    "ru": {
+        "в", "во", "на", "с", "со", "к", "ко", "о", "об", "обо", "из", "изо", "от", "ото", "по",
+        "за", "до", "у", "при", "для", "без", "под", "над", "перед", "через", "про", "и", "а",
+        "но", "или", "да", "ни", "не", "что", "чтобы", "как", "если", "когда", "я", "ты", "он",
+        "она", "оно", "мы", "вы", "они", "мой", "моя", "моё", "мою", "моем", "ими", "твой",
+        "свой", "этот", "тот",
+    },
+    "uk": {
+        "в", "у", "на", "з", "із", "зі", "до", "від", "по", "за", "про", "при", "для", "без",
+        "під", "над", "перед", "через", "і", "й", "та", "а", "але", "або", "чи", "що", "щоб",
+        "як", "коли", "якщо", "не", "ні", "я", "ти", "він", "вона", "воно", "ми", "ви", "вони",
+        "мій", "твій", "свій", "цей", "той",
+    },
+}
+
 IRREGULAR_CLOSED_OVERRIDES = {
     "en": {
         "am": ["be"], "is": ["be"], "are": ["be"], "was": ["be"], "were": ["be"], "been": ["be"], "being": ["be"],
         "has": ["have"], "had": ["have"], "having": ["have"],
         "does": ["do"], "did": ["do"], "done": ["do"],
+        "given": ["given", "give"], "gone": ["gone", "go"], "said": ["said", "say"], "came": ["came", "come"],
+        "couldn't": ["couldn't", "can't", "cannot"],
     },
     "de": {
         "bin": ["sein"], "bist": ["sein"], "ist": ["sein"], "sind": ["sein"], "seid": ["sein"],
@@ -179,38 +267,60 @@ IRREGULAR_CLOSED_OVERRIDES = {
         "узяв": ["взяти"], "узяла": ["взяти"], "узяли": ["взяти"], "узяти": ["взяти"],
         "дійшов": ["дійти"], "дійшла": ["дійти"], "дійшли": ["дійти"],
         "маю": ["мати"], "маєш": ["мати"], "має": ["мати"], "маємо": ["мати"], "маєте": ["мати"], "мають": ["мати"],
+        "почав": ["почати"], "іде": ["іти", "йти"],
     },
     "nl": {
         "ben": ["zijn"], "bent": ["zijn"], "is": ["zijn"], "was": ["zijn"], "waren": ["zijn"], "geweest": ["zijn"],
         "heb": ["hebben"], "hebt": ["hebben"], "heeft": ["hebben"], "had": ["hebben"], "hadden": ["hebben"], "gehad": ["hebben"],
+        "doe": ["doen"], "gezien": ["zien"], "zat": ["zitten"],
     },
     "sv": {
         "är": ["vara"], "var": ["vara"], "varit": ["vara"], "har": ["ha"], "hade": ["ha"], "haft": ["ha"],
     },
     "es": {
-        "soy": ["ser"], "eres": ["ser"], "es": ["ser"], "somos": ["ser"], "son": ["ser"], "fue": ["ser"], "fueron": ["ser"],
-        "estoy": ["estar"], "estás": ["estar"], "está": ["estar"], "están": ["estar"], "estaba": ["estar"], "estuvo": ["estar"],
+        "soy": ["ser"], "eres": ["ser"], "es": ["ser"], "somos": ["ser"], "son": ["ser"],
+        "fui": ["ser", "ir"], "fuiste": ["ser", "ir"], "fue": ["ser", "ir"], "fuimos": ["ser", "ir"],
+        "fueron": ["ser", "ir"], "fuera": ["ser", "ir"], "fuese": ["ser", "ir"],
+        "estoy": ["estar"], "estás": ["estar"], "está": ["estar"], "están": ["estar"],
+        "estaba": ["estar"], "estuvo": ["estar"], "esté": ["estar"],
+        "dé": ["dar"], "dés": ["dar"], "sé": ["saber", "ser"],
+        "hace": ["hacer"], "dado": ["dar"], "dicho": ["decir"],
     },
     "fr": {
-        "suis": ["être"], "es": ["être"], "est": ["être"], "sommes": ["être"], "sont": ["être"], "étais": ["être"], "était": ["être"], "été": ["être"],
-        "ai": ["avoir"], "as": ["avoir"], "avons": ["avoir"], "ont": ["avoir"], "avait": ["avoir"], "eu": ["avoir"],
+        "suis": ["être"], "es": ["être"], "est": ["être"], "sommes": ["être"], "sont": ["être"],
+        "étais": ["être"], "était": ["être"], "été": ["être"], "soit": ["être"],
+        "a": ["a", "avoir"], "ai": ["avoir"], "as": ["avoir"], "avons": ["avoir"], "ont": ["avoir"],
+        "avait": ["avoir"], "eu": ["avoir"],
+        "allé": ["aller"], "allée": ["aller"], "allés": ["aller"], "allées": ["aller"],
+        "passé": ["passer"], "né": ["naître"], "vu": ["voir"], "su": ["savoir"], "puis": ["pouvoir"],
     },
     "it": {
-        "sono": ["essere"], "sei": ["essere"], "è": ["essere"], "siamo": ["essere"], "era": ["essere"], "stato": ["essere"],
-        "ho": ["avere"], "hai": ["avere"], "ha": ["avere"], "abbiamo": ["avere"], "hanno": ["avere"], "aveva": ["avere"], "avuto": ["avere"],
+        "sono": ["essere"], "sei": ["essere"], "è": ["essere"], "siamo": ["essere"], "era": ["essere"],
+        "stato": ["essere"], "sia": ["essere"],
+        "ho": ["avere"], "hai": ["avere"], "ha": ["avere"], "abbiamo": ["avere"], "hanno": ["avere"],
+        "aveva": ["avere"], "avuto": ["avere"],
+        "sta": ["stare"], "sto": ["stare"], "so": ["sapere"], "scritto": ["scrivere"], "dà": ["dare"],
     },
     "pt": {
-        "sou": ["ser"], "és": ["ser"], "é": ["ser"], "somos": ["ser"], "são": ["ser"], "foi": ["ser"], "foram": ["ser"],
-        "estou": ["estar"], "está": ["estar"], "estão": ["estar"], "estava": ["estar"], "esteve": ["estar"],
+        "sou": ["ser"], "és": ["ser"], "é": ["ser"], "somos": ["ser"], "são": ["ser"],
+        "fui": ["ser", "ir"], "foi": ["ser", "ir"], "foram": ["ser", "ir"],
+        "fora": ["ser", "ir"], "fosse": ["ser", "ir"],
+        "estou": ["estar"], "estás": ["estar"], "está": ["estar"], "estão": ["estar"],
+        "estava": ["estar"], "esteve": ["estar"],
+        "dá": ["dar"], "dado": ["dar"], "dada": ["dar"], "feito": ["fazer"], "feita": ["fazer"],
     },
     "ca": {
-        "sóc": ["ser"], "ets": ["ser"], "és": ["ser"], "som": ["ser"], "són": ["ser"], "era": ["ser"], "va": ["anar"],
+        "sóc": ["ser"], "ets": ["ser"], "és": ["ser"], "som": ["ser"], "són": ["ser"], "era": ["ser"],
+        "sia": ["ser"], "va": ["anar"], "fa": ["fer"], "té": ["tenir"], "mort": ["morir"], "escrit": ["escriure"],
     },
     "ru": {
         "был": ["быть"], "была": ["быть"], "было": ["быть"], "были": ["быть"], "есть": ["быть"],
+        "дай": ["дать"], "давай": ["давать"], "давайте": ["давать"],
     },
     "pl": {
-        "jest": ["być"], "są": ["być"], "był": ["być"], "była": ["być"], "było": ["być"], "byli": ["być"], "były": ["być"],
+        "jest": ["być"], "są": ["być"], "był": ["być"], "była": ["być"], "było": ["być"],
+        "byli": ["być"], "były": ["być"], "bądź": ["być"],
+        "ma": ["mieć"], "może": ["móc"], "musi": ["musieć"],
     },
 }
 
@@ -219,11 +329,20 @@ TIER_PRIORITY = {
     "reflexive_verb": 3, "corpus_lemmatized": 2, "llm_core": 3, "other_phrase": 1,
 }
 
+ASPECT_TAG_RE = re.compile(r"\s+(?:pf|impf)\b.*$", re.IGNORECASE)
+
 
 def norm_text(text: str) -> str:
-    d = unicodedata.normalize("NFD", text)
-    s = "".join(ch for ch in d if ch != "\u0301")
-    return unicodedata.normalize("NFC", s).lower().strip()
+    d = unicodedata.normalize("NFD", text.replace("İ", "i"))
+    out: list[str] = []
+    last_base = ""
+    for ch in d:
+        if ch == "\u0301" and last_base and "\u0400" <= last_base <= "\u04ff":
+            continue
+        if not unicodedata.combining(ch):
+            last_base = ch
+        out.append(ch)
+    return unicodedata.normalize("NFC", "".join(out)).replace("\u2019", "'").replace("\u2018", "'").lower().strip()
 
 
 def norm_sent(text: str) -> str:
@@ -428,6 +547,7 @@ def compile_language(lang: str, excl: set[str]) -> dict:
     t0 = time.perf_counter()
     closed_class_words: set[str] = set()
     lemmas_raw: defaultdict[str, set[str]] = defaultdict(set)
+    verb_lemmas_raw: defaultdict[str, set[str]] = defaultdict(set)
     contiguous_map: dict[tuple[str, ...], dict] = {}
     separable_map: dict[tuple[str, str], dict] = {}
     slot_map: dict[tuple[str, ...], dict] = {}
@@ -488,7 +608,8 @@ def compile_language(lang: str, excl: set[str]) -> dict:
             if len(raw_toks) == 1:
                 wn = raw_toks[0]
                 if pos in CLOSED_CLASS_POS:
-                    closed_class_words.add(wn)
+                    if not all_stale:
+                        closed_class_words.add(wn)
                     continue
                 if pos not in OPEN_CLASS_POS:
                     continue
@@ -496,12 +617,14 @@ def compile_language(lang: str, excl: set[str]) -> dict:
                     lemmas_raw[wn].add(wn)
                 for s in senses:
                     for fo in s.get("form_of", []) or []:
-                        target = str(fo.get("word", "")).strip()
+                        target = ASPECT_TAG_RE.sub("", str(fo.get("word", "")).strip()).strip()
                         if not target or is_affix_or_abbrev(target):
                             continue
                         tt = tokenize_words(target)
                         if len(tt) == 1:
                             lemmas_raw[wn].add(tt[0])
+                            if pos == "verb":
+                                verb_lemmas_raw[wn].add(tt[0])
                 for fm in obj.get("forms", []) or []:
                     ftags = {str(t).lower() for t in fm.get("tags", []) or []}
                     if ftags & SKIP_FORM_TAGS:
@@ -513,6 +636,8 @@ def compile_language(lang: str, excl: set[str]) -> dict:
                     if len(ftoks) == 1:
                         if not all_form_of:
                             lemmas_raw[ftoks[0]].add(wn)
+                            if pos == "verb":
+                                verb_lemmas_raw[ftoks[0]].add(wn)
                     elif lang in ("de", "nl") and pos == "verb" and len(ftoks) == 2 and not all_form_of and not all_stale:
                         vform, part = ftoks
                         if wn.startswith(part) and len(wn) > len(part) + 2 and part.isalpha() and vform.isalpha():
@@ -617,6 +742,29 @@ def compile_language(lang: str, excl: set[str]) -> dict:
             toks = ph.split()
             if tuple(toks) not in contiguous_map:
                 add_contiguous(toks, "idiomatic", "kaikki_enwikt", 0.7, ph)
+        extra_slot_patterns = (
+            ["take", "GAP", "for", "granted"],
+            ["take", "GAP", "into", "account"],
+            ["keep", "GAP", "in", "mind"],
+            ["bear", "GAP", "in", "mind"],
+            ["bring", "GAP", "to", "mind"],
+            ["bring", "GAP", "to", "light"],
+            ["put", "GAP", "at", "ease"],
+            ["take", "GAP", "by", "surprise"],
+            ["catch", "GAP", "off", "guard"],
+            ["leave", "GAP", "in", "the", "dark"],
+        )
+        for pat in extra_slot_patterns:
+            tkey = tuple(pat)
+            if tkey not in slot_map:
+                canon = " ".join("..." if x == "GAP" else x for x in pat)
+                slot_map[tkey] = {
+                    "pattern": pat,
+                    "tier": "idiomatic",
+                    "source": "kaikki_enwikt",
+                    "canonical": canon,
+                    "idiom_ratio": 0.9,
+                }
 
     if lang in ("de", "nl"):
         stop_p = {"ich", "du", "er", "sie", "es", "wir", "ihr", "man", "sich", "nicht", "der", "die", "das", "ein", "eine", "und", "oder", "ist", "hat", "ik", "je", "hij", "zij", "we", "het", "de", "een", "en", "niet"}
@@ -632,7 +780,8 @@ def compile_language(lang: str, excl: set[str]) -> dict:
                 if is_refl:
                     refl_sep_verbs.add(skey)
 
-    # Clean lemma table with closed-class protection
+    # Clean lemma table with strict function-word protection (homograph verbs keep verb lemmas).
+    strict_func = STRICT_FUNCTION_WORDS.get(lang, set())
     lemmas_clean: dict[str, list[str]] = {}
     for surf, lset in sorted(lemmas_raw.items()):
         if surf in closed_class_words:
@@ -643,9 +792,13 @@ def compile_language(lang: str, excl: set[str]) -> dict:
             cleaned.insert(0, surf)
         lemmas_clean[surf] = cleaned
     for cw in closed_class_words:
-        lemmas_clean[cw] = [cw]
+        v_lems = sorted(verb_lemmas_raw.get(cw, set()) - {cw})
+        if cw not in strict_func and v_lems:
+            lemmas_clean[cw] = [cw] + v_lems
+        else:
+            lemmas_clean[cw] = [cw]
     for surf, override in IRREGULAR_CLOSED_OVERRIDES.get(lang, {}).items():
-        lemmas_clean[surf] = list(override)
+        lemmas_clean[norm_text(surf)] = [norm_text(v) for v in override]
 
     # Strict corpus_lemmatized mining from zero-leakage v4-train.jsonl
     seen_sids: set[str] = set()

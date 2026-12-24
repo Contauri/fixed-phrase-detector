@@ -103,7 +103,7 @@ ROMANCE_ENCLITIC_SUFFIXES = {
     "es": ("me", "te", "se", "nos", "os", "lo", "la", "le"),
     "ca": ("-se", "-me", "-te", "-nos", "-vos", "-lo", "-la", "-ho", "-hi", "-en"),
     "it": ("si", "mi", "ti", "ci", "vi"),
-    "pt": ("-se", "-me", "-te", "-nos", "-vos"),
+    "pt": ("-se", "-me", "-te", "-nos", "-vos", "-lo", "-la", "-los", "-las", "-lhe", "-lhes"),
 }
 FLEX_REVERSIBLE_LANGS = {"de", "nl", "uk", "ru", "pl"}
 SEPARABLE_REFL_LANGS = {"de", "nl"}
@@ -111,8 +111,15 @@ SEPARABLE_REFL_LANGS = {"de", "nl"}
 
 def norm_word(text: str) -> str:
     d = unicodedata.normalize("NFD", text.replace("İ", "i"))
-    s = "".join(ch for ch in d if ch != "\u0301")
-    return unicodedata.normalize("NFC", s).lower()
+    out: list[str] = []
+    last_base = ""
+    for ch in d:
+        if ch == "\u0301" and last_base and "\u0400" <= last_base <= "\u04ff":
+            continue
+        if not unicodedata.combining(ch):
+            last_base = ch
+        out.append(ch)
+    return unicodedata.normalize("NFC", "".join(out)).replace("\u2019", "'").replace("\u2018", "'").lower()
 
 
 def tokenize_surface(text: str) -> list[dict[str, object]]:
@@ -226,8 +233,25 @@ class BinaryStage1Matcher:
         sufs = ROMANCE_ENCLITIC_SUFFIXES.get(self.lang)
         if sufs:
             for suf in sufs:
-                if surface_norm.endswith(suf) and len(surface_norm) > len(suf) + 2:
+                is_hyphen = suf.startswith("-")
+                min_base = 2 if is_hyphen else 3
+                if surface_norm.endswith(suf) and len(surface_norm) >= len(suf) + min_base:
                     base = surface_norm[: -len(suf)]
+                    if is_hyphen:
+                        base_id = self.sl.find_string_id(base)
+                        self._add_unique(out, seen, base_id)
+                        if base_id >= 0:
+                            for lid in self.sl.get_lemmas(base_id):
+                                self._add_unique(out, seen, lid)
+                        break
+                    if self.lang == "es" and base.endswith(("ando", "iendo", "ándo", "iéndo")):
+                        es_base = base.replace("ándo", "ando").replace("iéndo", "iendo")
+                        base_id = self.sl.find_string_id(es_base)
+                        self._add_unique(out, seen, base_id)
+                        if base_id >= 0:
+                            for lid in self.sl.get_lemmas(base_id):
+                                self._add_unique(out, seen, lid)
+                        break
                     if (self.lang == "it" and len(base) >= 3) or base.endswith(("ar", "er", "ir", "re")):
                         if self.lang == "it" and not base.endswith("e"):
                             self._add_unique(out, seen, self.sl.find_string_id(base + "e"))

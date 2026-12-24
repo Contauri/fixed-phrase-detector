@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: New release tag to publish (for example v8)
+        description: New release tag to publish (for example v9)
         required: true
         type: string
       source_tag:
         description: Existing modular release tag providing base models, emb_core, MBPE v3, delta EMB4 tables, MWE1 slices, and parity_fixture.json
         required: true
-        default: v8
+        default: v9
         type: string
       strict_parity:
         description: Fail if parity_fixture.json spans change under config/thresholds.json
