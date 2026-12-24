@@ -105,8 +105,9 @@ jobs:
           sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
           ndk_dir="$sdk_root/ndk/27.2.12479018"
           if [[ ! -d "$ndk_dir" ]]; then
-            yes | "$sdk_root/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" >/dev/null
+            (set +o pipefail; yes | "$sdk_root/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" >/dev/null)
           fi
+          test -d "$ndk_dir"
           echo "ANDROID_NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
           echo "Using NDK at $ndk_dir"
 
