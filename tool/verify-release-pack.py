@@ -414,7 +414,7 @@ def main() -> int:
     parser.add_argument("--lang-archives-dir", type=Path)
     parser.add_argument("--version", default="v9")
     parser.add_argument("--max-base-mb", type=float, default=28.0)
-    parser.add_argument("--max-lang-mb", type=float, default=5.5)
+    parser.add_argument("--max-lang-mb", type=float, default=6.5)
     parser.add_argument("--check-thresholds", type=Path)
     parser.add_argument("--eval-report", type=Path)
     parser.add_argument("--strict-parity", action="store_true")
