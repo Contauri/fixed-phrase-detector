@@ -77,3 +77,45 @@ jobs:
         run: |
           python3 -m pip install numpy==2.5.5
           python3 -m unittest tests/test_native_parity.py -v
+
+  android-native:
+    name: Build and verify Android libmwe_core.so
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain and Android targets
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          rustc --version
+          cargo --version
+
+      - name: Ensure Android NDK 27.2.12479018
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          ndk_dir="$sdk_root/ndk/27.2.12479018"
+          if [[ ! -d "$ndk_dir" ]]; then
+            yes | "$sdk_root/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" >/dev/null
+          fi
+          echo "ANDROID_NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
+          echo "Using NDK at $ndk_dir"
+
+      - name: Build and verify Android JNI libraries
+        run: bash tool/build-android-native.sh "$RUNNER_TEMP/android-jni"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-mwe-core-jni
+          path: ${{ runner.temp }}/android-jni
+          retention-days: 7
+          if-no-files-found: error

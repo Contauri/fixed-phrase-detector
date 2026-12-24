@@ -20,7 +20,7 @@ defaults:
 
 jobs:
   verify:
-    name: Verify checksums, MBPE v3, core+delta EMB4, MWE1, and LiteRT parity
+    name: Verify checksums, archives, and binaries
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -34,10 +34,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install LiteRT verifier dependencies
-        run: python3 -m pip install ai-edge-litert==2.4.1 numpy==2.5.5
-
-      - name: Download, verify checksums, and run strict parity check
+      - name: Resolve release tag
+        id: meta
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
@@ -47,20 +45,148 @@ jobs:
           if [[ -z "$tag" ]]; then
             tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName')"
           fi
+          if [[ "$tag" == native-* ]]; then
+            kind="native"
+          elif [[ "$tag" =~ ^v[0-9] ]]; then
+            kind="model"
+          else
+            echo "Unsupported release tag format: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+
+      - name: Verify native Android release
+        if: steps.meta.outputs.kind == 'native'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          work="$RUNNER_TEMP/verify-native"
+          extract="$work/extract"
+          rm -rf "$work"
+          mkdir -p "$extract"
+
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$work"
+          (cd "$work" && sha256sum -c SHA256SUMS.txt)
+
+          export WORK_DIR="$work" EXTRACT_DIR="$extract"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import tarfile
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          work = Path(os.environ["WORK_DIR"])
+          extract = Path(os.environ["EXTRACT_DIR"])
+          asset = f"contauri-mwe-core-android-{tag}.tar.gz"
+          archive_path = work / asset
+          manifest = json.loads((work / "native-manifest.json").read_text(encoding="utf-8"))
+          expected_names = ["arm64-v8a/libmwe_core.so", "armeabi-v7a/libmwe_core.so", "x86_64/libmwe_core.so"]
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          assert manifest["version"] == tag, manifest["version"]
+          assert manifest["asset"] == asset, manifest["asset"]
+          assert sha256_file(archive_path) == manifest["archive_sha256"], "archive SHA-256 mismatch"
+
+          with tarfile.open(archive_path, "r:gz") as tf:
+              members = tf.getmembers()
+              names = [m.name for m in members]
+              assert names == expected_names, f"Unexpected archive members: {names}"
+              for m in members:
+                  assert m.isfile() and not m.issym() and not m.islnk(), f"Non-regular entry: {m.name}"
+                  assert not m.name.startswith("/") and ".." not in Path(m.name).parts, m.name
+                  dest = extract / m.name
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  with tf.extractfile(m) as src, dest.open("wb") as dst:
+                      dst.write(src.read())
+
+          for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
+              so = extract / abi / "libmwe_core.so"
+              actual_sha = sha256_file(so)
+              assert actual_sha == manifest["abis"][abi]["sha256"], f"{abi} SHA-256 mismatch"
+              assert so.stat().st_size == manifest["abis"][abi]["bytes"], f"{abi} size mismatch"
+          print("Native archive and manifest verified.")
+          PY
+
+          expected_syms=(
+            Java_app_contauri_mwe_NativeMweCore_clauseSliceJson
+            Java_app_contauri_mwe_NativeMweCore_emb4DequantizeFallback
+            Java_app_contauri_mwe_NativeMweCore_emb4EmbedSequence
+            Java_app_contauri_mwe_NativeMweCore_emb4Free
+            Java_app_contauri_mwe_NativeMweCore_emb4HiddenSize
+            Java_app_contauri_mwe_NativeMweCore_emb4Open
+            Java_app_contauri_mwe_NativeMweCore_emb4OpenFile
+            Java_app_contauri_mwe_NativeMweCore_mbpeEncodeWordsJson
+            Java_app_contauri_mwe_NativeMweCore_mbpeFree
+            Java_app_contauri_mwe_NativeMweCore_mbpeOpen
+            Java_app_contauri_mwe_NativeMweCore_mbpeOpenFile
+            Java_app_contauri_mwe_NativeMweCore_normWord
+            Java_app_contauri_mwe_NativeMweCore_stage1Free
+            Java_app_contauri_mwe_NativeMweCore_stage1MatchJson
+            Java_app_contauri_mwe_NativeMweCore_stage1Open
+            Java_app_contauri_mwe_NativeMweCore_stage1OpenFile
+            Java_app_contauri_mwe_NativeMweCore_tokenizeSurfaceJson
+          )
+
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            so="$extract/$abi/libmwe_core.so"
+            aligns="$(readelf -lW "$so" | awk '/^[[:space:]]*LOAD[[:space:]]/{print $NF}')"
+            count=0
+            while IFS= read -r align; do
+              [[ -z "$align" ]] && continue
+              count=$((count + 1))
+              if [[ "$align" != "0x4000" ]]; then
+                echo "ERROR: $abi LOAD align is $align (expected 0x4000)" >&2
+                exit 1
+              fi
+            done <<< "$aligns"
+            if [[ "$count" -eq 0 ]]; then
+              echo "ERROR: $abi has no LOAD segments" >&2
+              exit 1
+            fi
+            syms="$(readelf --dyn-syms -W "$so" | awk '/Java_app_contauri_mwe_NativeMweCore_/ {print $8}')"
+            for sym in "${expected_syms[@]}"; do
+              if ! grep -qx "$sym" <<< "$syms"; then
+                echo "ERROR: $abi missing JNI export $sym" >&2
+                exit 1
+              fi
+            done
+            echo "Verified $abi: $count LOAD segments at 0x4000, ${#expected_syms[@]} JNI exports OK"
+          done
+
+      - name: Install LiteRT verifier dependencies
+        if: steps.meta.outputs.kind == 'model'
+        run: python3 -m pip install ai-edge-litert==2.4.1 numpy==2.5.5
+
+      - name: Download, verify checksums, and run strict parity check
+        if: steps.meta.outputs.kind == 'model'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
           work="$RUNNER_TEMP/verify-pack"
           base_dir="$work/base"
           langs_dir="$work/lang"
           rm -rf "$work"
           mkdir -p "$base_dir" "$langs_dir"
 
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$work"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$work"
           (cd "$work" && sha256sum -c SHA256SUMS.txt)
 
-          base_asset="contauri-mwe-base-${tag}.tar.gz"
+          base_asset="contauri-mwe-base-${TAG}.tar.gz"
           tar -xzf "$work/$base_asset" -C "$base_dir"
           for lang in en es ca fr de it pt nl pl sv ru uk; do
             mkdir -p "$langs_dir/$lang"
-            tar -xzf "$work/contauri-mwe-lang-${lang}-${tag}.tar.gz" -C "$langs_dir/$lang"
+            tar -xzf "$work/contauri-mwe-lang-${lang}-${TAG}.tar.gz" -C "$langs_dir/$lang"
           done
 
           # Allow up to 4 verified borderline phrase mismatches across 46 rows for XNNPACK x86_64 vs ARM64 rounding.
@@ -71,7 +197,7 @@ jobs:
             --fixture "$work/parity_fixture.json" \
             --base-archive "$work/$base_asset" \
             --lang-archives-dir "$work" \
-            --version "$tag" \
+            --version "$TAG" \
             --check-thresholds config/thresholds.json \
             --smoke-suite eval/real_book_smoke.json \
             --strict-parity \

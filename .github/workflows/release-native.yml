@@ -1,0 +1,200 @@
+name: Release native Android libraries
+
+on:
+  push:
+    tags:
+      - 'native-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Native release tag to publish (for example native-v0.1.0)
+        required: true
+        type: string
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Test, cross-compile, verify, and package libmwe_core.so
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.pack.outputs.artifact-id }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="${INPUT_VERSION:-$REF_NAME}"
+          if [[ ! "$version" =~ ^native-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid native release version: $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable toolchain and Android targets
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          rustc --version
+          cargo --version
+
+      - name: Run Rust tests and Python parity checks
+        run: |
+          cargo test --manifest-path native/mwe-core/Cargo.toml
+          cargo build --release --manifest-path native/mwe-core/Cargo.toml
+          python3 -m pip install numpy==2.5.5
+          MWE_CORE_LIB=native/mwe-core/target/release/libmwe_core.so \
+            python3 -m unittest tests/test_native_parity.py -v
+
+      - name: Ensure Android NDK 27.2.12479018
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          ndk_dir="$sdk_root/ndk/27.2.12479018"
+          if [[ ! -d "$ndk_dir" ]]; then
+            yes | "$sdk_root/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" >/dev/null
+          fi
+          echo "ANDROID_NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
+          echo "Using NDK at $ndk_dir"
+
+      - name: Cross-compile and verify Android JNI libraries
+        run: bash tool/build-android-native.sh "$RUNNER_TEMP/native-stage"
+
+      - name: Package deterministic archive and manifest
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          out="$RUNNER_TEMP/native-out"
+          stage="$RUNNER_TEMP/native-stage"
+          rm -rf "$out"
+          mkdir -p "$out"
+          RUSTC_VERSION="$(rustc --version)"
+          export OUT_DIR="$out" STAGE_DIR="$stage" RUSTC_VERSION
+          python3 - <<'PY'
+          import gzip
+          import hashlib
+          import json
+          import os
+          import tarfile
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          commit = os.environ["COMMIT_SHA"]
+          rustc = os.environ["RUSTC_VERSION"]
+          stage = Path(os.environ["STAGE_DIR"])
+          out = Path(os.environ["OUT_DIR"])
+          abis = ["arm64-v8a", "armeabi-v7a", "x86_64"]
+          asset = f"contauri-mwe-core-android-{version}.tar.gz"
+          archive_path = out / asset
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          abi_meta = {}
+          with archive_path.open("wb") as raw_f:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz:
+                  with tarfile.open(fileobj=gz, mode="w") as tf:
+                      for abi in abis:
+                          src = stage / abi / "libmwe_core.so"
+                          if not src.is_file():
+                              raise SystemExit(f"Missing {src}")
+                          info = tf.gettarinfo(str(src), arcname=f"{abi}/libmwe_core.so")
+                          info.uid = 0
+                          info.gid = 0
+                          info.uname = ""
+                          info.gname = ""
+                          info.mtime = 0
+                          info.mode = 0o755
+                          with src.open("rb") as sf:
+                              tf.addfile(info, sf)
+                          abi_meta[abi] = {
+                              "sha256": sha256_file(src),
+                              "bytes": src.stat().st_size,
+                          }
+
+          archive_sha = sha256_file(archive_path)
+          manifest = {
+              "version": version,
+              "commit": commit,
+              "ndk": "27.2.12479018",
+              "rustc": rustc,
+              "asset": asset,
+              "archive_sha256": archive_sha,
+              "abis": abi_meta,
+          }
+          manifest_path = out / "native-manifest.json"
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          sums_path = out / "SHA256SUMS.txt"
+          sums_path.write_text(
+              f"{archive_sha}  {asset}\n{sha256_file(manifest_path)}  native-manifest.json\n",
+              encoding="utf-8",
+          )
+          PY
+          (cd "$out" && sha256sum -c SHA256SUMS.txt)
+          ls -lh "$out"
+
+      - id: pack
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-release-${{ steps.meta.outputs.version }}
+          path: ${{ runner.temp }}/native-out
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish native GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/native-release-out
+
+      - name: Upload verified native release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          dir="$RUNNER_TEMP/native-release-out"
+          asset="contauri-mwe-core-android-${VERSION}.tar.gz"
+          (cd "$dir" && sha256sum -c SHA256SUMS.txt)
+          sha256="$(awk -v f="$asset" '$2 == f {print $1}' "$dir/SHA256SUMS.txt")"
+          notes="16 KB-aligned Android JNI libraries for mwe_core (${asset}, SHA-256 ${sha256})."
+          files=("$dir/$asset" "$dir/native-manifest.json" "$dir/SHA256SUMS.txt")
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$VERSION" "${files[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "${VERSION}: Android JNI libmwe_core.so" \
+              --notes "$notes"
+          fi
