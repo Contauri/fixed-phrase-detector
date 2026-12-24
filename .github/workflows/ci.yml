@@ -38,4 +38,42 @@ jobs:
         run: python3 -m py_compile train/*.py tool/*.py
 
       - name: Check shell scripts
-        run: shellcheck tool/publish-model-pack.sh
+        run: shellcheck tool/publish-model-pack.sh tool/build-android-native.sh
+
+  native:
+    name: Rust mwe_core tests and Python parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install Rust stable toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustc --version
+          cargo --version
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path native/mwe-core/Cargo.toml
+
+      - name: Build release libmwe_core
+        run: cargo build --release --manifest-path native/mwe-core/Cargo.toml
+
+      - name: Run Python-to-Rust parity tests
+        env:
+          MWE_CORE_LIB: native/mwe-core/target/release/libmwe_core.so
+        run: |
+          python3 -m pip install numpy==2.5.5
+          python3 -m unittest tests/test_native_parity.py -v

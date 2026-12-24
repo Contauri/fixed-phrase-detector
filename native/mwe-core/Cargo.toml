@@ -1,0 +1,27 @@
+[package]
+name = "mwe_core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "mwe_core"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+jni = ["dep:jni"]
+
+[dependencies]
+unicode-normalization = "0.1"
+unicode-general-category = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jni = { version = "0.21", optional = true }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

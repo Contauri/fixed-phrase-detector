@@ -13,3 +13,7 @@ SHA256SUMS.txt
 metrics.json
 parity_fixture.json
 .DS_Store
+native/mwe-core/target/
+*.so
+*.dylib
+*.dll
