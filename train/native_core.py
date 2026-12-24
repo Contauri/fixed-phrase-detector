@@ -47,6 +47,8 @@ class NativeMweCore:
 
         lib.mwe_stage1_open.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t]
         lib.mwe_stage1_open.restype = ctypes.c_void_p
+        lib.mwe_stage1_open_file.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        lib.mwe_stage1_open_file.restype = ctypes.c_void_p
         lib.mwe_stage1_free.argtypes = [ctypes.c_void_p]
         lib.mwe_stage1_free.restype = None
         lib.mwe_stage1_match_tokens_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
@@ -54,6 +56,8 @@ class NativeMweCore:
 
         lib.mwe_mbpe_open.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         lib.mwe_mbpe_open.restype = ctypes.c_void_p
+        lib.mwe_mbpe_open_file.argtypes = [ctypes.c_char_p]
+        lib.mwe_mbpe_open_file.restype = ctypes.c_void_p
         lib.mwe_mbpe_free.argtypes = [ctypes.c_void_p]
         lib.mwe_mbpe_free.restype = None
         lib.mwe_mbpe_encode_words_json.argtypes = [
@@ -66,6 +70,8 @@ class NativeMweCore:
 
         lib.mwe_emb4_open.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         lib.mwe_emb4_open.restype = ctypes.c_void_p
+        lib.mwe_emb4_open_file.argtypes = [ctypes.c_char_p]
+        lib.mwe_emb4_open_file.restype = ctypes.c_void_p
         lib.mwe_emb4_free.argtypes = [ctypes.c_void_p]
         lib.mwe_emb4_free.restype = None
         lib.mwe_emb4_hidden_size.argtypes = [ctypes.c_void_p]
@@ -113,6 +119,12 @@ class NativeMweCore:
             raise ValueError(f"Native mwe_stage1_open failed for {lang}")
         return NativeStage1(self, handle)
 
+    def open_stage1_file(self, lang: str, path: Path) -> "NativeStage1":
+        handle = self.lib.mwe_stage1_open_file(lang.encode("ascii"), str(path).encode("utf-8"))
+        if not handle:
+            raise ValueError(f"Native mwe_stage1_open_file failed for {lang} at {path}")
+        return NativeStage1(self, handle)
+
     def open_mbpe(self, raw: bytes) -> "NativeMbpe":
         buf = ctypes.create_string_buffer(raw, len(raw))
         handle = self.lib.mwe_mbpe_open(buf, len(raw))
@@ -120,11 +132,23 @@ class NativeMweCore:
             raise ValueError("Native mwe_mbpe_open failed")
         return NativeMbpe(self, handle)
 
+    def open_mbpe_file(self, path: Path) -> "NativeMbpe":
+        handle = self.lib.mwe_mbpe_open_file(str(path).encode("utf-8"))
+        if not handle:
+            raise ValueError(f"Native mwe_mbpe_open_file failed for {path}")
+        return NativeMbpe(self, handle)
+
     def open_emb4(self, raw: bytes) -> "NativeEmb4":
         buf = ctypes.create_string_buffer(raw, len(raw))
         handle = self.lib.mwe_emb4_open(buf, len(raw))
         if not handle:
             raise ValueError("Native mwe_emb4_open failed")
+        return NativeEmb4(self, handle)
+
+    def open_emb4_file(self, path: Path) -> "NativeEmb4":
+        handle = self.lib.mwe_emb4_open_file(str(path).encode("utf-8"))
+        if not handle:
+            raise ValueError(f"Native mwe_emb4_open_file failed for {path}")
         return NativeEmb4(self, handle)
 
 

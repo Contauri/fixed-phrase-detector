@@ -1,5 +1,6 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
+use std::path::Path;
 use std::slice;
 
 use crate::emb4::Emb4Table;
@@ -68,6 +69,26 @@ pub unsafe extern "C" fn mwe_stage1_open(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn mwe_stage1_open_file(
+    lang: *const c_char,
+    path: *const c_char,
+) -> *mut Stage1Matcher {
+    if lang.is_null() || path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(lang_s) = CStr::from_ptr(lang).to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(path_s) = CStr::from_ptr(path).to_str() else {
+        return std::ptr::null_mut();
+    };
+    match Stage1Matcher::open_file(lang_s, Path::new(path_s)) {
+        Ok(m) => Box::into_raw(Box::new(m)),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn mwe_stage1_free(handle: *mut Stage1Matcher) {
     if !handle.is_null() {
         drop(Box::from_raw(handle));
@@ -97,6 +118,20 @@ pub unsafe extern "C" fn mwe_mbpe_open(bytes: *const u8, len: usize) -> *mut Mbp
     }
     let raw = slice::from_raw_parts(bytes, len).to_vec();
     match MbpeV3::open(raw) {
+        Ok(t) => Box::into_raw(Box::new(t)),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mwe_mbpe_open_file(path: *const c_char) -> *mut MbpeV3 {
+    if path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(path_s) = CStr::from_ptr(path).to_str() else {
+        return std::ptr::null_mut();
+    };
+    match MbpeV3::open_file(Path::new(path_s)) {
         Ok(t) => Box::into_raw(Box::new(t)),
         Err(_) => std::ptr::null_mut(),
     }
@@ -139,6 +174,20 @@ pub unsafe extern "C" fn mwe_emb4_open(bytes: *const u8, len: usize) -> *mut Emb
     }
     let raw = slice::from_raw_parts(bytes, len).to_vec();
     match Emb4Table::open(raw) {
+        Ok(t) => Box::into_raw(Box::new(t)),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mwe_emb4_open_file(path: *const c_char) -> *mut Emb4Table {
+    if path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(path_s) = CStr::from_ptr(path).to_str() else {
+        return std::ptr::null_mut();
+    };
+    match Emb4Table::open_file(Path::new(path_s)) {
         Ok(t) => Box::into_raw(Box::new(t)),
         Err(_) => std::ptr::null_mut(),
     }

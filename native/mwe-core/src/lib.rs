@@ -1,3 +1,4 @@
+pub mod backing;
 pub mod emb4;
 pub mod ffi;
 #[cfg(feature = "jni")]

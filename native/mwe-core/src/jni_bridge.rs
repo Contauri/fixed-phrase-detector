@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use jni::objects::{JByteArray, JClass, JFloatArray, JIntArray, JString};
 use jni::sys::{jint, jlong, jstring};
 use jni::JNIEnv;
@@ -79,6 +81,28 @@ pub extern "system" fn Java_app_contauri_mwe_NativeMweCore_stage1Open(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_app_contauri_mwe_NativeMweCore_stage1OpenFile(
+    mut env: JNIEnv,
+    _cls: JClass,
+    lang: JString,
+    path: JString,
+) -> jlong {
+    let Ok(lang_s): Result<String, _> = env.get_string(&lang).map(Into::into) else {
+        return 0;
+    };
+    let Ok(path_s): Result<String, _> = env.get_string(&path).map(Into::into) else {
+        return 0;
+    };
+    match Stage1Matcher::open_file(&lang_s, Path::new(&path_s)) {
+        Ok(m) => Box::into_raw(Box::new(m)) as jlong,
+        Err(err) => {
+            throw_illegal_arg(&mut env, &err);
+            0
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "system" fn Java_app_contauri_mwe_NativeMweCore_stage1Free(
     _env: JNIEnv,
     _cls: JClass,
@@ -123,6 +147,24 @@ pub extern "system" fn Java_app_contauri_mwe_NativeMweCore_mbpeOpen(
         return 0;
     };
     match MbpeV3::open(raw) {
+        Ok(m) => Box::into_raw(Box::new(m)) as jlong,
+        Err(err) => {
+            throw_illegal_arg(&mut env, &err);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_contauri_mwe_NativeMweCore_mbpeOpenFile(
+    mut env: JNIEnv,
+    _cls: JClass,
+    path: JString,
+) -> jlong {
+    let Ok(path_s): Result<String, _> = env.get_string(&path).map(Into::into) else {
+        return 0;
+    };
+    match MbpeV3::open_file(Path::new(&path_s)) {
         Ok(m) => Box::into_raw(Box::new(m)) as jlong,
         Err(err) => {
             throw_illegal_arg(&mut env, &err);
@@ -188,6 +230,24 @@ pub unsafe extern "system" fn Java_app_contauri_mwe_NativeMweCore_emb4Open(
         return 0;
     };
     match Emb4Table::open(raw) {
+        Ok(t) => Box::into_raw(Box::new(t)) as jlong,
+        Err(err) => {
+            throw_illegal_arg(&mut env, &err);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_contauri_mwe_NativeMweCore_emb4OpenFile(
+    mut env: JNIEnv,
+    _cls: JClass,
+    path: JString,
+) -> jlong {
+    let Ok(path_s): Result<String, _> = env.get_string(&path).map(Into::into) else {
+        return 0;
+    };
+    match Emb4Table::open_file(Path::new(&path_s)) {
         Ok(t) => Box::into_raw(Box::new(t)) as jlong,
         Err(err) => {
             throw_illegal_arg(&mut env, &err);

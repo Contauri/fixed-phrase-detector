@@ -219,6 +219,15 @@ impl Stage1Matcher {
         })
     }
 
+    pub fn open_file(lang: &str, path: &std::path::Path) -> Result<Self, String> {
+        let sl = Mwe1Slice::open_lang_file(path, lang)?;
+        Ok(Self {
+            lang: lang.to_string(),
+            sl,
+            max_len: 6,
+        })
+    }
+
     fn add_unique(out: &mut Vec<u32>, seen: &mut HashSet<u32>, wid: i32) {
         if wid >= 0 {
             let u = wid as u32;

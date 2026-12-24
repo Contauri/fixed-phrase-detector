@@ -13,6 +13,7 @@ default = []
 jni = ["dep:jni"]
 
 [dependencies]
+memmap2 = "0.9"
 unicode-normalization = "0.1"
 unicode-general-category = "0.6"
 serde = { version = "1", features = ["derive"] }

@@ -109,6 +109,33 @@ class TestNativeCoreParity(unittest.TestCase):
                 self.assertEqual(len(got), len(exp))
                 self.assertLess(max(abs(a - b) for a, b in zip(got, exp)), 1e-6)
 
+            # File-backed mmap loader parity and empty/missing file refusals
+            core_p = Path(tmp) / "emb_core.bin"
+            delta_p = Path(tmp) / "emb.bin"
+            core_p.write_bytes(core_raw)
+            delta_p.write_bytes(delta_raw)
+            rs_m_file = self.core.open_stage1_file("en", p)
+            rs_tok_file = self.core.open_mbpe_file(bp)
+            rs_core_file = self.core.open_emb4_file(core_p)
+            rs_delta_file = self.core.open_emb4_file(delta_p)
+            toks = tokenize_surface("She turned the bright light off at any rate.")
+            self.assertEqual(rs_m_file.match_tokens(toks), py_m.match_tokens(toks))
+            self.assertEqual(list(rs_tok_file.encode_words(words, tids)), list(py_tok.encode_words(words, tids)))
+            for tid in (0, 3, 10, 42, 999999):
+                got = rs_delta_file.dequantize_token_with_fallback(tid, rs_core_file)
+                exp = py_delta.dequantize_token_with_fallback_list(tid, py_core)
+                self.assertLess(max(abs(a - b) for a, b in zip(got, exp)), 1e-6)
+            empty_p = Path(tmp) / "empty.bin"
+            empty_p.write_bytes(b"")
+            missing_p = Path(tmp) / "missing.bin"
+            for bad in (empty_p, missing_p):
+                with self.assertRaises(ValueError):
+                    self.core.open_stage1_file("en", bad)
+                with self.assertRaises(ValueError):
+                    self.core.open_mbpe_file(bad)
+                with self.assertRaises(ValueError):
+                    self.core.open_emb4_file(bad)
+
     def test_real_book_smoke_json_tokenization(self) -> None:
         cases = json.loads((REPO_ROOT / "eval" / "real_book_smoke.json").read_text(encoding="utf-8"))
         for case in cases:

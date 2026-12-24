@@ -1,3 +1,6 @@
+use std::path::Path;
+
+use crate::backing::BackingBytes;
 use crate::mwe1::{read_u16_le, read_u32_le};
 
 const EMB4_MAGIC: &[u8; 4] = b"EMB4";
@@ -32,7 +35,7 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
 }
 
 pub struct Emb4Table {
-    data: Vec<u8>,
+    data: BackingBytes,
     pub vocab_count: usize,
     pub hidden_size: usize,
     pub block_size: usize,
@@ -46,6 +49,14 @@ pub struct Emb4Table {
 
 impl Emb4Table {
     pub fn open(raw: Vec<u8>) -> Result<Self, String> {
+        Self::open_backing(BackingBytes::Owned(raw))
+    }
+
+    pub fn open_file(path: &Path) -> Result<Self, String> {
+        Self::open_backing(BackingBytes::from_file(path)?)
+    }
+
+    pub fn open_backing(raw: BackingBytes) -> Result<Self, String> {
         if raw.len() < HEADER_BYTES || &raw[0..4] != EMB4_MAGIC {
             return Err("Invalid EMB4 header".to_string());
         }

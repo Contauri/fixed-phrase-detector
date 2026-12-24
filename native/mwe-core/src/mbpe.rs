@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::path::Path;
 
 use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::backing::BackingBytes;
 use crate::mwe1::read_u32_le;
 
 pub const SEQ_LEN: usize = 64;
@@ -44,7 +46,7 @@ pub struct EncodedWords {
 }
 
 pub struct MbpeV3 {
-    data: Vec<u8>,
+    data: BackingBytes,
     vocab: HashMap<String, i32>,
     byte_ids: [i32; 256],
     merge_count: usize,
@@ -54,6 +56,14 @@ pub struct MbpeV3 {
 
 impl MbpeV3 {
     pub fn open(raw: Vec<u8>) -> Result<Self, String> {
+        Self::open_backing(BackingBytes::Owned(raw))
+    }
+
+    pub fn open_file(path: &Path) -> Result<Self, String> {
+        Self::open_backing(BackingBytes::from_file(path)?)
+    }
+
+    pub fn open_backing(raw: BackingBytes) -> Result<Self, String> {
         if raw.len() < HEADER_BYTES || &raw[0..4] != MBPE_MAGIC {
             return Err("Invalid MBPE v3 header".to_string());
         }
@@ -99,7 +109,11 @@ impl MbpeV3 {
             if tid >= vocab_count || nxt < prev || nxt > pool_bytes {
                 return Err(format!("Corrupt MBPE v3 entry at {i}"));
             }
-            let s = String::from_utf8_lossy(&raw[HEADER_BYTES + prev..HEADER_BYTES + nxt]).into_owned();
+            let slice = &raw[HEADER_BYTES + prev..HEADER_BYTES + nxt];
+            let s = match std::str::from_utf8(slice) {
+                Ok(valid) => valid.to_owned(),
+                Err(_) => String::from_utf8_lossy(slice).into_owned(),
+            };
             vocab.insert(s, tid as i32);
             prev = nxt;
         }

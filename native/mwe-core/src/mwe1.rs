@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::path::Path;
+
+use crate::backing::BackingBytes;
 
 pub const MWE1_MAGIC: &[u8; 4] = b"MWE1";
 pub const MWE1_VERSION: u32 = 1;
@@ -58,9 +61,10 @@ pub fn unpack_ratio(raw: u16) -> f64 {
     (raw as f64) / 65535.0
 }
 
-#[derive(Debug, Clone)]
 pub struct Mwe1Slice {
-    data: Vec<u8>,
+    backing: BackingBytes,
+    base_off: usize,
+    len: usize,
     pub str_pool_off: usize,
     pub str_pool_len: usize,
     pub str_offsets_off: usize,
@@ -130,16 +134,40 @@ impl Mwe1Slice {
             .get(lang)
             .copied()
             .ok_or_else(|| format!("MWE1 missing slice for lang '{lang}'"))?;
-        let slice_bytes = raw[off..off + sz].to_vec();
-        Self::from_slice_bytes(slice_bytes, lang)
+        Self::from_backing(BackingBytes::Owned(raw[off..off + sz].to_vec()), 0, sz, lang)
     }
 
-    fn from_slice_bytes(data: Vec<u8>, code: &str) -> Result<Self, String> {
-        let blob_size = data.len();
-        if blob_size < SLICE_HEADER_SIZE {
-            return Err(format!("[{code}] slice too small: {blob_size}"));
+    pub fn open_lang_backing(backing: BackingBytes, lang: &str) -> Result<Self, String> {
+        let (off, sz) = {
+            let index = parse_directory(&backing)?;
+            index
+                .get(lang)
+                .copied()
+                .ok_or_else(|| format!("MWE1 missing slice for lang '{lang}'"))?
+        };
+        Self::from_backing(backing, off, sz, lang)
+    }
+
+    pub fn open_lang_file(path: &Path, lang: &str) -> Result<Self, String> {
+        let backing = BackingBytes::from_file(path)?;
+        Self::open_lang_backing(backing, lang)
+    }
+
+    fn from_backing(
+        backing: BackingBytes,
+        base_off: usize,
+        blob_size: usize,
+        code: &str,
+    ) -> Result<Self, String> {
+        if blob_size < SLICE_HEADER_SIZE
+            || base_off
+                .checked_add(blob_size)
+                .map_or(true, |end| end > backing.len())
+        {
+            return Err(format!("[{code}] slice too small or out of bounds: {blob_size}"));
         }
-        let f = |idx: usize| read_u32_le(&data, idx * 4) as usize;
+        let data = &backing[base_off..base_off + blob_size];
+        let f = |idx: usize| read_u32_le(data, idx * 4) as usize;
         let sl = Self {
             str_pool_off: f(0),
             str_pool_len: f(1),
@@ -165,7 +193,9 @@ impl Mwe1Slice {
             refl_count: f(21),
             flex_off: f(22),
             flex_count: f(23),
-            data,
+            backing,
+            base_off,
+            len: blob_size,
         };
         let check = |off: usize, len: usize, label: &str| -> Result<(), String> {
             if off < SLICE_HEADER_SIZE
@@ -191,18 +221,25 @@ impl Mwe1Slice {
         check(sl.refl_off, sl.refl_count * REFL_ENTRY_SIZE, "refl")?;
         check(sl.flex_off, sl.flex_count * FLEX_ENTRY_SIZE, "flex")?;
         if sl.lemma_count > 0 {
-            let last_val_end = read_u32_le(&sl.data, sl.lemma_ranges_off + sl.lemma_count * 4) as usize;
+            let last_val_end =
+                read_u32_le(sl.buf(), sl.lemma_ranges_off + sl.lemma_count * 4) as usize;
             check(sl.lemma_vals_off, last_val_end * 4, "lemma_vals")?;
         }
         Ok(sl)
     }
 
     #[inline]
+    fn buf(&self) -> &[u8] {
+        &self.backing[self.base_off..self.base_off + self.len]
+    }
+
+    #[inline]
     pub fn get_string_bytes(&self, sid: u32) -> &[u8] {
         let s = sid as usize;
-        let s0 = read_u32_le(&self.data, self.str_offsets_off + s * 4) as usize;
-        let s1 = read_u32_le(&self.data, self.str_offsets_off + (s + 1) * 4) as usize;
-        &self.data[self.str_pool_off + s0..self.str_pool_off + s1]
+        let data = self.buf();
+        let s0 = read_u32_le(data, self.str_offsets_off + s * 4) as usize;
+        let s1 = read_u32_le(data, self.str_offsets_off + (s + 1) * 4) as usize;
+        &data[self.str_pool_off + s0..self.str_pool_off + s1]
     }
 
     #[inline]
@@ -236,9 +273,10 @@ impl Mwe1Slice {
         let mut lo: usize = 0;
         let mut hi: usize = self.lemma_count;
         let mut found: Option<usize> = None;
+        let data = self.buf();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let k = read_u32_le(&self.data, self.lemma_keys_off + mid * 4);
+            let k = read_u32_le(data, self.lemma_keys_off + mid * 4);
             match k.cmp(&word_id) {
                 std::cmp::Ordering::Equal => {
                     found = Some(mid);
@@ -251,11 +289,11 @@ impl Mwe1Slice {
         let Some(idx) = found else {
             return Vec::new();
         };
-        let r0 = read_u32_le(&self.data, self.lemma_ranges_off + idx * 4) as usize;
-        let r1 = read_u32_le(&self.data, self.lemma_ranges_off + (idx + 1) * 4) as usize;
+        let r0 = read_u32_le(data, self.lemma_ranges_off + idx * 4) as usize;
+        let r1 = read_u32_le(data, self.lemma_ranges_off + (idx + 1) * 4) as usize;
         let mut out = Vec::with_capacity(r1 - r0);
         for i in r0..r1 {
-            out.push(read_u32_le(&self.data, self.lemma_vals_off + i * 4));
+            out.push(read_u32_le(data, self.lemma_vals_off + i * 4));
         }
         out
     }
@@ -263,23 +301,25 @@ impl Mwe1Slice {
     #[inline]
     pub fn trie_node(&self, node_idx: usize) -> (u32, u32, i32) {
         let off = self.trie_nodes_off + node_idx * TRIE_NODE_SIZE;
+        let data = self.buf();
         (
-            read_u32_le(&self.data, off),
-            read_u32_le(&self.data, off + 4),
-            read_i32_le(&self.data, off + 8),
+            read_u32_le(data, off),
+            read_u32_le(data, off + 4),
+            read_i32_le(data, off + 8),
         )
     }
 
     pub fn trie_step(&self, node_idx: usize, word_id: u32) -> i32 {
         let (edge_start, edge_count, _) = self.trie_node(node_idx);
+        let data = self.buf();
         let mut lo: usize = 0;
         let mut hi: usize = edge_count as usize;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let off = self.trie_edges_off + (edge_start as usize + mid) * TRIE_EDGE_SIZE;
-            let eid = read_u32_le(&self.data, off);
+            let eid = read_u32_le(data, off);
             match eid.cmp(&word_id) {
-                std::cmp::Ordering::Equal => return read_u32_le(&self.data, off + 4) as i32,
+                std::cmp::Ordering::Equal => return read_u32_le(data, off + 4) as i32,
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
             }
@@ -290,19 +330,21 @@ impl Mwe1Slice {
     #[inline]
     pub fn contig_entry(&self, entry_idx: usize) -> (u32, u16, u16) {
         let off = self.entries_off + entry_idx * CONTIG_ENTRY_SIZE;
+        let data = self.buf();
         (
-            read_u32_le(&self.data, off),
-            read_u16_le(&self.data, off + 4),
-            read_u16_le(&self.data, off + 6),
+            read_u32_le(data, off),
+            read_u16_le(data, off + 4),
+            read_u16_le(data, off + 6),
         )
     }
 
     fn lower_bound_first_u32(&self, base_off: usize, count: usize, stride: usize, key: u32) -> usize {
+        let data = self.buf();
         let mut lo = 0;
         let mut hi = count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let val = read_u32_le(&self.data, base_off + mid * stride);
+            let val = read_u32_le(data, base_off + mid * stride);
             if val < key {
                 lo = mid + 1;
             } else {
@@ -313,21 +355,22 @@ impl Mwe1Slice {
     }
 
     pub fn sep_for_verb(&self, verb_id: u32) -> Vec<SepRow> {
+        let data = self.buf();
         let mut out = Vec::new();
         let mut i = self.lower_bound_first_u32(self.sep_off, self.sep_count, SEP_ENTRY_SIZE, verb_id);
         while i < self.sep_count {
             let off = self.sep_off + i * SEP_ENTRY_SIZE;
-            let vid = read_u32_le(&self.data, off);
+            let vid = read_u32_le(data, off);
             if vid != verb_id {
                 break;
             }
             out.push(SepRow {
                 verb_id: vid,
-                part_id: read_u32_le(&self.data, off + 4),
-                canon_id: read_u32_le(&self.data, off + 8),
-                max_gap: self.data[off + 12],
-                flags: self.data[off + 13],
-                ratio_u16: read_u16_le(&self.data, off + 14),
+                part_id: read_u32_le(data, off + 4),
+                canon_id: read_u32_le(data, off + 8),
+                max_gap: data[off + 12],
+                flags: data[off + 13],
+                ratio_u16: read_u16_le(data, off + 14),
             });
             i += 1;
         }
@@ -335,19 +378,20 @@ impl Mwe1Slice {
     }
 
     pub fn slots_for_head(&self, head_id: u32) -> Vec<SlotRow> {
+        let data = self.buf();
         let mut out = Vec::new();
         let mut i = self.lower_bound_first_u32(self.slot_off, self.slot_count, SLOT_ENTRY_SIZE, head_id);
         while i < self.slot_count {
             let off = self.slot_off + i * SLOT_ENTRY_SIZE;
-            if read_u32_le(&self.data, off) != head_id {
+            if read_u32_le(data, off) != head_id {
                 break;
             }
             out.push(SlotRow {
-                canon_id: read_u32_le(&self.data, off + 4),
-                tok_start: read_u32_le(&self.data, off + 8),
-                tok_len: self.data[off + 12],
-                flags: self.data[off + 13],
-                ratio_u16: read_u16_le(&self.data, off + 14),
+                canon_id: read_u32_le(data, off + 4),
+                tok_start: read_u32_le(data, off + 8),
+                tok_len: data[off + 12],
+                flags: data[off + 13],
+                ratio_u16: read_u16_le(data, off + 14),
             });
             i += 1;
         }
@@ -355,24 +399,26 @@ impl Mwe1Slice {
     }
 
     pub fn slot_pattern(&self, tok_start: u32, tok_len: u8) -> Vec<u32> {
+        let data = self.buf();
         let start = tok_start as usize;
         let len = tok_len as usize;
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
-            out.push(read_u32_le(&self.data, self.slot_toks_off + (start + i) * 4));
+            out.push(read_u32_le(data, self.slot_toks_off + (start + i) * 4));
         }
         out
     }
 
     pub fn refl_for_verb(&self, verb_id: u32) -> Option<ReflRow> {
+        let data = self.buf();
         let i = self.lower_bound_first_u32(self.refl_off, self.refl_count, REFL_ENTRY_SIZE, verb_id);
         if i < self.refl_count {
             let off = self.refl_off + i * REFL_ENTRY_SIZE;
-            if read_u32_le(&self.data, off) == verb_id {
+            if read_u32_le(data, off) == verb_id {
                 return Some(ReflRow {
-                    canon_id: read_u32_le(&self.data, off + 4),
-                    flags: read_u16_le(&self.data, off + 8) as u8,
-                    ratio_u16: read_u16_le(&self.data, off + 10),
+                    canon_id: read_u32_le(data, off + 4),
+                    flags: read_u16_le(data, off + 8) as u8,
+                    ratio_u16: read_u16_le(data, off + 10),
                 });
             }
         }
@@ -380,20 +426,21 @@ impl Mwe1Slice {
     }
 
     pub fn flex_for_head(&self, head_id: u32) -> Vec<FlexRow> {
+        let data = self.buf();
         let mut out = Vec::new();
         let mut i = self.lower_bound_first_u32(self.flex_off, self.flex_count, FLEX_ENTRY_SIZE, head_id);
         while i < self.flex_count {
             let off = self.flex_off + i * FLEX_ENTRY_SIZE;
-            if read_u32_le(&self.data, off) != head_id {
+            if read_u32_le(data, off) != head_id {
                 break;
             }
             out.push(FlexRow {
-                tok1: read_u32_le(&self.data, off + 4),
-                tok2: read_u32_le(&self.data, off + 8),
-                canon_id: read_u32_le(&self.data, off + 12),
-                max_gap: self.data[off + 16],
-                flags: self.data[off + 17],
-                ratio_u16: read_u16_le(&self.data, off + 18),
+                tok1: read_u32_le(data, off + 4),
+                tok2: read_u32_le(data, off + 8),
+                canon_id: read_u32_le(data, off + 12),
+                max_gap: data[off + 16],
+                flags: data[off + 17],
+                ratio_u16: read_u16_le(data, off + 18),
             });
             i += 1;
         }
