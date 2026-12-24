@@ -69,6 +69,15 @@ def fake_quant_sym_int4_channelwise(w: torch.Tensor) -> torch.Tensor:
     return w + (dq - w).detach()
 
 
+def fake_quant_sym_int8_channelwise(w: torch.Tensor) -> torch.Tensor:
+    """Symmetric channelwise INT8 weight fake quantization (qmin=-128, qmax=127) with STE."""
+    max_abs = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    scale = max_abs / 127.0
+    q = torch.round(w / scale).clamp(-128.0, 127.0)
+    dq = q * scale
+    return w + (dq - w).detach()
+
+
 def fake_quant_sym_int4_blockwise32(w: torch.Tensor) -> torch.Tensor:
     """Symmetric blockwise-32 INT4 weight fake quantization on last dim with STE."""
     orig_shape = w.shape
@@ -84,41 +93,53 @@ def fake_quant_sym_int4_blockwise32(w: torch.Tensor) -> torch.Tensor:
 
 
 class QatLinearWrapper(nn.Module):
-    """Wraps an nn.Linear with toggleable channelwise INT4 STE fake quantization."""
+    """Wraps an nn.Linear with toggleable symmetric channelwise INT4/INT8 STE fake quantization."""
 
-    def __init__(self, inner: nn.Linear) -> None:
+    def __init__(self, inner: nn.Linear, num_bits: int = 8) -> None:
         super().__init__()
         self.weight = inner.weight
         self.bias = inner.bias
         self.in_features = inner.in_features
         self.out_features = inner.out_features
+        self.num_bits = num_bits
         self.qat_enabled = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = fake_quant_sym_int4_channelwise(self.weight) if self.qat_enabled else self.weight
+        if self.qat_enabled:
+            if self.num_bits == 4:
+                w = fake_quant_sym_int4_channelwise(self.weight)
+            elif self.num_bits == 8:
+                w = fake_quant_sym_int8_channelwise(self.weight)
+            else:
+                raise ValueError(f"Unsupported QAT num_bits={self.num_bits}")
+        else:
+            w = self.weight
         return F.linear(x, w, self.bias)
 
 
-def wrap_backbone_layers_for_qat(module: nn.Module, enabled: bool = False) -> int:
+def wrap_backbone_layers_for_qat(module: nn.Module, enabled: bool = False, num_bits: int = 8) -> int:
     count = 0
     for name, child in list(module.named_children()):
         if isinstance(child, QatLinearWrapper):
             child.qat_enabled = enabled
+            child.num_bits = num_bits
             count += 1
         elif isinstance(child, nn.Linear):
-            w = QatLinearWrapper(child)
+            w = QatLinearWrapper(child, num_bits=num_bits)
             w.qat_enabled = enabled
             setattr(module, name, w)
             count += 1
         else:
-            count += wrap_backbone_layers_for_qat(child, enabled=enabled)
+            count += wrap_backbone_layers_for_qat(child, enabled=enabled, num_bits=num_bits)
     return count
 
 
-def set_qat_mode(model: UnifiedMweV4, enabled: bool) -> None:
+def set_qat_mode(model: UnifiedMweV4, enabled: bool, linear_bits: int = 8) -> None:
     model.qat_emb_enabled = enabled
     for layer in model.backbone.layers:
-        wrap_backbone_layers_for_qat(layer, enabled=enabled)
+        wrap_backbone_layers_for_qat(layer, enabled=enabled, num_bits=linear_bits)
+    wrap_backbone_layers_for_qat(model.head_L4, enabled=enabled, num_bits=linear_bits)
+    wrap_backbone_layers_for_qat(model.head_L12, enabled=enabled, num_bits=linear_bits)
 
 
 def build_clean_masks(config, hidden_states: torch.Tensor, attention_mask: torch.Tensor, export_mode: bool = False):

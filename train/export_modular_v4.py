@@ -41,6 +41,7 @@ from model_v4 import (  # noqa: E402
     SEQ_LEN,
     STRUCT_FEAT_DIM,
     ExportL0L4NoEmb,
+    ExportL4L12,
     UnifiedMweV4,
 )
 from stage1_binary import Mwe1Reader, compile_language_slice, write_mwe1_bundle  # noqa: E402
@@ -244,6 +245,40 @@ def export_l0_l4_noemb(core: UnifiedMweV4, out_dir: Path, force: bool = False) -
     return fp32_path, int8_path
 
 
+def export_l4_l12(core: UnifiedMweV4, out_dir: Path, force: bool = False) -> tuple[Path, Path]:
+    fp32_path = out_dir / "mwe_v4_L4_L12_fp32.tflite"
+    int8_path = out_dir / "mwe_v4_L4_L12_int8.tflite"
+    if force or not fp32_path.is_file():
+        ex_hi = (
+            torch.zeros((1, SEQ_LEN, core.hidden_size), dtype=torch.float32),
+            torch.ones((1, SEQ_LEN), dtype=torch.long),
+            torch.zeros((1, MAX_WORDS, SEQ_LEN), dtype=torch.float32),
+            torch.zeros((1, MAX_WORDS), dtype=torch.float32),
+            torch.zeros((1, MAX_CANDS, MAX_WORDS), dtype=torch.float32),
+            torch.zeros((1, MAX_CANDS, MAX_WORDS), dtype=torch.float32),
+            torch.zeros((1, MAX_CANDS, MAX_WORDS), dtype=torch.float32),
+            torch.zeros((1, MAX_CANDS, MAX_WORDS), dtype=torch.float32),
+            torch.zeros((1, MAX_CANDS, MAX_WORDS), dtype=torch.float32),
+            torch.zeros((1, MAX_CANDS, STRUCT_FEAT_DIM), dtype=torch.float32),
+        )
+        print("Converting ExportL4L12 -> FP32 LiteRT...", flush=True)
+        litert_torch.convert(ExportL4L12(core).eval(), ex_hi).export(str(fp32_path))
+    if force or not int8_path.is_file():
+        print("Quantizing ExportL4L12 -> INT8 channelwise LiteRT...", flush=True)
+        Quantizer(
+            str(fp32_path),
+            quantization_recipe=[mk_op(qtyping.TFLOperationName.ALL_SUPPORTED, 8, "CHANNELWISE")],
+        ).quantize(serialize_to_path=str(int8_path))
+
+    hi = Interpreter(model_path=str(int8_path))
+    hi.allocate_tensors()
+    assert len(hi.get_input_details()) == 10, f"Expected 10 inputs in L4_L12, got {len(hi.get_input_details())}"
+    assert len(hi.get_output_details()) == 3, f"Expected 3 outputs in L4_L12, got {len(hi.get_output_details())}"
+    raw_mb = int8_path.stat().st_size / (1024 * 1024)
+    print(f"L4_L12_int8 verified: raw={raw_mb:.2f} MB, gz={gz_bytes(int8_path) / (1024 * 1024):.2f} MB", flush=True)
+    return fp32_path, int8_path
+
+
 def verify_lo_l4_noemb_tflite(int8_path: Path, hidden_size: int) -> None:
     # Sanity-check exported signature and ensure embedding matrix is absent.
     lo = Interpreter(model_path=str(int8_path))
@@ -298,7 +333,7 @@ def prf(tp: int, fp: int, fn: int) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt", required=True, type=Path)
-    parser.add_argument("--hi-model", required=True, type=Path)
+    parser.add_argument("--hi-model", type=Path, default=None)
     parser.add_argument("--bpe-bin", required=True, type=Path)
     parser.add_argument("--v3-thresholds", required=True, type=Path)
     parser.add_argument("--pruned-dir", required=True, type=Path)
@@ -355,7 +390,11 @@ def main() -> int:
     else:
         _, lo_int8_work = export_l0_l4_noemb(core, work_dir, force=args.force_export)
         shutil.copy2(lo_int8_work, lo_dst)
-        shutil.copy2(args.hi_model, hi_dst)
+        if args.hi_model is not None:
+            shutil.copy2(args.hi_model, hi_dst)
+        else:
+            _, hi_int8_work = export_l4_l12(core, work_dir, force=args.force_export)
+            shutil.copy2(hi_int8_work, hi_dst)
     mbpe_strings = load_mbpe_vocab_strings(args.bpe_bin)
     raw_bpe = compile_mbpe_v3_bytes(args.bpe_bin.read_bytes())
     verify_mbpe_v3_bytes(raw_bpe)

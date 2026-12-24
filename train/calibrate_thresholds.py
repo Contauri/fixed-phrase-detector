@@ -44,7 +44,8 @@ def prf(tp: int, fp: int, fn: int) -> dict[str, float]:
 
 
 def load_eval_rows(eval_dir: Path, eval_name: str) -> list[dict]:
-    path = eval_dir / f"{eval_name}.json"
+    pre = eval_dir.parent / "eval-prelabelled" / f"{eval_name}.json"
+    path = pre if pre.is_file() else (eval_dir / f"{eval_name}.json")
     if not path.is_file():
         return []
     raw = json.loads(path.read_text(encoding="utf-8"))
@@ -61,6 +62,7 @@ def main() -> int:
     parser.add_argument("--eval-dir", required=True, type=Path)
     parser.add_argument("--out-thresholds", type=Path)
     parser.add_argument("--min-precision", type=float, default=0.70)
+    parser.add_argument("--min-s1-th", type=float, default=-1.0)
     args = parser.parse_args()
 
     base_cfg = json.loads((args.base_dir / "base_config.json").read_text(encoding="utf-8"))
@@ -130,10 +132,11 @@ def main() -> int:
 
         best_any = None
         best_prec = None
+        s1_grid = [th for th in DEFAULT_S1_GRID if th >= args.min_s1_th]
         for use_ov in (False, True):
             ov_opts = DEFAULT_OV_GRID if use_ov else (3.0,)
             for ov_th in ov_opts:
-                for s1_th in DEFAULT_S1_GRID:
+                for s1_th in s1_grid:
                     tp = fp = fn = exited = 0
                     for golds, kept, vh, fp_hits, t4, p4, c4, t12, p12, c12 in cached:
                         s1_w = set()

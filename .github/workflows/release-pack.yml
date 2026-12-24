@@ -10,7 +10,7 @@ on:
       source_tag:
         description: Existing modular release tag providing base models, emb_core, MBPE v3, delta EMB4 tables, MWE1 slices, and parity_fixture.json
         required: true
-        default: v9
+        default: v10
         type: string
       strict_parity:
         description: Fail if parity_fixture.json spans change under config/thresholds.json

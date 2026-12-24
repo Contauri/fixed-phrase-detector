@@ -100,7 +100,7 @@ def write_deterministic_targz(archive_path: Path, src_dir: Path, files: tuple[st
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v9")
+    parser.add_argument("--version", default="v10")
     parser.add_argument("--modular-dir", required=True, type=Path)
     parser.add_argument("--source-fixture", required=True, type=Path)
     parser.add_argument("--thresholds", type=Path, default=REPO_ROOT / "config" / "thresholds.json")
