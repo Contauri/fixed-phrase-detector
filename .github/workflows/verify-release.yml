@@ -73,5 +73,6 @@ jobs:
             --lang-archives-dir "$work" \
             --version "$tag" \
             --check-thresholds config/thresholds.json \
+            --smoke-suite eval/real_book_smoke.json \
             --strict-parity \
             --max-mismatches 4

@@ -1,0 +1,136 @@
+[
+  {
+    "id": "en_semicolon_given_up",
+    "lang": "en",
+    "text": "He had given up attending to matters of practical importance; he had lost all desire to do so.",
+    "clause_split": true,
+    "tap_word": "given",
+    "must_detect": ["given up"]
+  },
+  {
+    "id": "en_curly_slot_took_for_granted",
+    "lang": "en",
+    "text": "He\u2019d come up with a plan and took it for granted.",
+    "must_detect": ["come up with", "took for granted"]
+  },
+  {
+    "id": "en_curly_gone_out_of_way",
+    "lang": "en",
+    "text": "He\u2019s gone out of his way to help.",
+    "must_detect": ["gone out of his way"]
+  },
+  {
+    "id": "en_curly_couldnt_help",
+    "lang": "en",
+    "text": "He couldn\u2019t help laughing at the joke.",
+    "must_detect": ["couldn't help"]
+  },
+  {
+    "id": "en_blocked_literal_negative",
+    "lang": "en",
+    "text": "She wanted to go to the park close to home.",
+    "must_not_detect": ["go to", "close to"]
+  },
+  {
+    "id": "es_gerund_enclitic_dandose_cuenta",
+    "lang": "es",
+    "text": "Se detuvo d\u00e1ndose cuenta de que hab\u00eda perdido la llave.",
+    "must_detect": ["d\u00e1ndose cuenta"]
+  },
+  {
+    "id": "es_hace_falta",
+    "lang": "es",
+    "text": "No hace falta que te preocupes por eso ahora.",
+    "must_detect": ["hace falta"]
+  },
+  {
+    "id": "ca_enclitic_adonant_se_de",
+    "lang": "ca",
+    "text": "Va marxar adonant-se de l'error que havia com\u00e8s.",
+    "must_detect": ["adonant-se de"]
+  },
+  {
+    "id": "ca_tenir_lloc",
+    "lang": "ca",
+    "text": "Al final va tenir lloc la reuni\u00f3 important.",
+    "must_detect": ["tenir lloc"]
+  },
+  {
+    "id": "fr_se_rendre_compte",
+    "lang": "fr",
+    "text": "Il a fini par se rendre compte de son erreur.",
+    "must_detect": ["se rendre compte"]
+  },
+  {
+    "id": "fr_tout_a_fait",
+    "lang": "fr",
+    "text": "Elle avait tout \u00e0 fait raison sur ce point.",
+    "must_detect": ["tout \u00e0 fait"]
+  },
+  {
+    "id": "de_separable_teilnehmen",
+    "lang": "de",
+    "text": "Er nahm an der wichtigen Sitzung teil.",
+    "must_detect": ["nahm teil"]
+  },
+  {
+    "id": "it_avere_luogo",
+    "lang": "it",
+    "text": "La riunione avr\u00e0 luogo domani mattina nel salone principale.",
+    "must_detect": ["avr\u00e0 luogo"]
+  },
+  {
+    "id": "it_tenere_conto",
+    "lang": "it",
+    "text": "Dobbiamo tenere conto di tutti i fatti.",
+    "must_detect": ["tenere conto"]
+  },
+  {
+    "id": "pt_hyphen_enclitic_deu_se_conta",
+    "lang": "pt",
+    "text": "De repente deu-se conta de que estava sozinho na sala.",
+    "must_detect": ["deu-se conta"]
+  },
+  {
+    "id": "pt_levar_em_conta",
+    "lang": "pt",
+    "text": "Devemos levar em conta todas as circunst\u00e2ncias do caso.",
+    "must_detect": ["levar em conta"]
+  },
+  {
+    "id": "nl_rekening_houden",
+    "lang": "nl",
+    "text": "Je moet rekening houden met het slechte weer van morgen.",
+    "must_detect": ["rekening houden met"]
+  },
+  {
+    "id": "pl_acute_wziac_udzial",
+    "lang": "pl",
+    "text": "Postanowi\u0142 wzi\u0105\u0107 udzia\u0142 w tym wa\u017cnym spotkaniu.",
+    "must_detect": ["wzi\u0105\u0107 udzia\u0142"]
+  },
+  {
+    "id": "pl_acute_brac_pod_uwage",
+    "lang": "pl",
+    "text": "Trzeba bra\u0107 pod uwag\u0119 wszystkie fakty przed decyzj\u0105.",
+    "must_detect": ["bra\u0107 pod uwag\u0119"]
+  },
+  {
+    "id": "sv_ta_reda_pa",
+    "lang": "sv",
+    "text": "Vi m\u00e5ste ta reda p\u00e5 vad som egentligen h\u00e4nde i g\u00e5r.",
+    "must_detect": ["ta reda p\u00e5"]
+  },
+  {
+    "id": "ru_cyrillic_stress_mark",
+    "lang": "ru",
+    "text": "\u041e\u043d \u043f\u0440\u0438\u0301\u043d\u044f\u043b \u0443\u0447\u0430\u0301\u0441\u0442\u0438\u0435 \u0432 \u043e\u0431\u0441\u0443\u0436\u0434\u0435\u043d\u0438\u0438 \u044d\u0442\u043e\u0433\u043e \u043f\u043b\u0430\u043d\u0430.",
+    "must_detect": ["\u043f\u0440\u0438\u0301\u043d\u044f\u043b \u0443\u0447\u0430\u0301\u0441\u0442\u0438\u0435"]
+  },
+  {
+    "id": "uk_braty_uchast",
+    "lang": "uk",
+    "text": "\u0412\u043e\u043d\u0430 \u0432\u0438\u0440\u0456\u0448\u0438\u043b\u0430 \u0431\u0440\u0430\u0442\u0438 \u0443\u0447\u0430\u0441\u0442\u044c \u0443 \u0446\u044c\u043e\u043c\u0443 \u0432\u0430\u0436\u043b\u0438\u0432\u043e\u043c\u0443 \u043f\u0440\u043e\u0454\u043a\u0442\u0456.",
+    "must_detect": ["\u0431\u0440\u0430\u0442\u0438 \u0443\u0447\u0430\u0441\u0442\u044c \u0443"]
+  }
+]

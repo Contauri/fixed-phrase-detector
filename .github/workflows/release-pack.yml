@@ -138,6 +138,7 @@ jobs:
             --lang-archives-dir "$out"
             --version "$VERSION"
             --check-thresholds config/thresholds.json
+            --smoke-suite eval/real_book_smoke.json
             --write-metrics "$out/metrics.json"
           )
           if [[ "$STRICT_PARITY" == 'true' ]]; then

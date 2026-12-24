@@ -9,15 +9,17 @@ import json
 import math
 import struct
 import sys
+import tarfile
 import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "train"))
 from emb4_binary import Emb4Reader, verify_emb4_bytes  # noqa: E402
+from mbpe_tokenizer import StandaloneMbpeTokenizer  # noqa: E402
 from mbpe_v3 import verify_mbpe_v3_bytes  # noqa: E402
 from stage1_binary import Mwe1Reader, TIER_ONEHOT_BY_CODE, TIER_TO_CODE, verify_mwe1_bytes  # noqa: E402
-from stage1_matcher import BinaryStage1Matcher, CLAUSE_BREAK_CHARS  # noqa: E402
+from stage1_matcher import BinaryStage1Matcher, CLAUSE_BREAK_CHARS, clause_slice_for, tokenize_surface  # noqa: E402
 
 BASE_REQUIRED_FILES = (
     "mwe_v4_L0_L4_noemb_int8.tflite",
@@ -402,6 +404,176 @@ def classify_phrase_mismatch(
     }
 
 
+def verify_tar_archive(archive_path: Path, expected_files: tuple[str, ...]) -> None:
+    """Reject hidden/AppleDouble entries, nested paths, symlinks, and missing or extra files."""
+    names: list[str] = []
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            raw_name = member.name
+            if not member.isfile():
+                raise ValueError(f"{archive_path.name}: non-regular tar entry rejected: {raw_name!r}")
+            if raw_name.startswith("/") or ".." in raw_name.split("/") or "/" in raw_name or "\\" in raw_name:
+                raise ValueError(f"{archive_path.name}: invalid or nested tar path rejected: {raw_name!r}")
+            if raw_name.startswith("."):
+                raise ValueError(f"{archive_path.name}: hidden or AppleDouble tar entry rejected: {raw_name!r}")
+            names.append(raw_name)
+    if len(names) != len(set(names)):
+        raise ValueError(f"{archive_path.name}: duplicate tar entries found: {names}")
+    if set(names) != set(expected_files):
+        missing = sorted(set(expected_files) - set(names))
+        extra = sorted(set(names) - set(expected_files))
+        raise ValueError(f"{archive_path.name}: tar entry mismatch (missing={missing}, extra={extra})")
+
+
+def _norm_smoke_phrase(text: str) -> str:
+    return " ".join(text.replace("\u2019", "'").replace("\u2018", "'").lower().split())
+
+
+def _find_tap_index(tokens: list[dict], tap_word: str | None, tap_occurrence: int = 0) -> int | None:
+    if not tap_word:
+        return None
+    target = _norm_smoke_phrase(tap_word)
+    seen = 0
+    for idx, tok in enumerate(tokens):
+        if _norm_smoke_phrase(str(tok.get("form", ""))) == target:
+            if seen == tap_occurrence:
+                return idx
+            seen += 1
+    return None
+
+
+def _run_row_inference(
+    row: dict,
+    s1_hits: list[dict],
+    cfg: dict,
+    emb_reader: Emb4Reader,
+    core_emb: Emb4Reader,
+    lo,
+    lo_in,
+    lo_out,
+    hi,
+    hi_in,
+    hi_out,
+    tau: float,
+    ov_max: float,
+) -> tuple[list[list[int]], bool]:
+    import numpy as np
+
+    tens, vh, fp_hits = encode_tensors(row, s1_hits)
+    kept = [int(x) for x in row["kept_token_ids"]]
+    if not vh and not cfg["use_ov"]:
+        pool = [{"token_ids": h["token_ids"], "score": 100.0} for h in fp_hits]
+        return sorted(sorted(c["token_ids"]) for c in dedup_by_score(pool)), True
+    embeds = emb_reader.embed_sequence_with_fallback_np(tens[0][0].tolist(), core_emb)
+    for idx, arr in zip(lo_in, [embeds] + tens[1:]):
+        lo.set_tensor(idx, arr)
+    lo.invoke()
+    h4 = np.asarray(lo.get_tensor(lo_out["h4"]))
+    t4 = np.asarray(lo.get_tensor(lo_out["tok"]))
+    p4 = np.asarray(lo.get_tensor(lo_out["pair"]))
+    c4 = np.asarray(lo.get_tensor(lo_out["cand"]))
+
+    s1_w = set()
+    for h in vh:
+        s1_w.update(h["_wis"])
+    for h in fp_hits:
+        s1_w.update(h["_wis"])
+    non_s1 = [float(sigmoid(t4[0, wi, 0])) for wi in range(len(kept)) if wi not in s1_w]
+    max_non_s1 = max(non_s1) if non_s1 else 0.0
+    do_exit = all(abs(float(c4[0, i])) >= tau for i in range(len(vh))) and (
+        (not cfg["use_ov"]) or (max_non_s1 < ov_max)
+    )
+    if do_exit:
+        tok_use, pair_use, cand_use = t4, p4, c4
+    else:
+        for idx, arr in zip(hi_in, [h4] + tens[1:]):
+            hi.set_tensor(idx, arr)
+        hi.invoke()
+        tok_use = np.asarray(hi.get_tensor(hi_out["tok"]))
+        pair_use = np.asarray(hi.get_tensor(hi_out["pair"]))
+        cand_use = np.asarray(hi.get_tensor(hi_out["cand"]))
+    got_phrases, _ = _decode_row_phrases(fp_hits, vh, kept, tok_use, pair_use, cand_use, cfg)
+    return got_phrases, False
+
+
+def run_smoke_suite(
+    smoke_path: Path,
+    tok: StandaloneMbpeTokenizer,
+    matchers: dict[str, BinaryStage1Matcher],
+    emb_readers: dict[str, Emb4Reader],
+    core_emb: Emb4Reader,
+    lang_cfgs: dict[str, dict],
+    lo,
+    lo_in,
+    lo_out,
+    hi,
+    hi_in,
+    hi_out,
+    tau: float,
+    ov_max: float,
+) -> dict:
+    """Evaluate real-book regression smoke cases end-to-end with optional semicolon clause narrowing."""
+    cases = json.loads(smoke_path.read_text(encoding="utf-8"))
+    failures: list[dict] = []
+    passed = 0
+    for case in cases:
+        cid = str(case["id"])
+        lang = str(case["lang"])
+        text = str(case["text"])
+        clause_split = bool(case.get("clause_split", False))
+        tap_word = case.get("tap_word")
+        tap_occ = int(case.get("tap_occurrence", 0))
+        must_detect = [str(p) for p in case.get("must_detect", [])]
+        must_not_detect = [str(p) for p in case.get("must_not_detect", [])]
+
+        surf = tokenize_surface(text)
+        if clause_split:
+            tap_idx = _find_tap_index(surf, tap_word, tap_occ)
+            if tap_idx is None:
+                failures.append({"id": cid, "lang": lang, "reason": f"tap_word {tap_word!r} not found in text"})
+                continue
+            surf = clause_slice_for(surf, tap_idx)
+        surf_capped = surf[:MAX_WORDS]
+        words = [str(t["form"]) for t in surf_capped]
+        token_ids = [int(t["id"]) for t in surf_capped]
+        is_punct = [bool(t["isPunct"]) for t in surf_capped]
+        input_ids, attn, spans, kept = tok.encode_words(words, token_ids)
+        row = {
+            "lang": lang,
+            "text": text,
+            "words": words,
+            "token_ids": token_ids,
+            "is_punct": is_punct,
+            "input_ids": input_ids,
+            "attention_mask": attn,
+            "word_spans": spans,
+            "kept_token_ids": kept,
+        }
+        s1_hits = [h for h in matchers[lang].match_tokens(surf_capped) if len(h["token_ids"]) >= 2]
+        got_span_ids, _ = _run_row_inference(
+            row, s1_hits, lang_cfgs[lang], emb_readers[lang], core_emb,
+            lo, lo_in, lo_out, hi, hi_in, hi_out, tau, ov_max,
+        )
+        form_by_id = {int(t["id"]): str(t["form"]) for t in surf_capped}
+        detected_raw = [" ".join(form_by_id[tid] for tid in sp if tid in form_by_id) for sp in got_span_ids]
+        detected_norm = {_norm_smoke_phrase(p) for p in detected_raw}
+
+        missing = [p for p in must_detect if _norm_smoke_phrase(p) not in detected_norm]
+        unexpected = [p for p in must_not_detect if _norm_smoke_phrase(p) in detected_norm]
+        if missing or unexpected:
+            failures.append({
+                "id": cid,
+                "lang": lang,
+                "text": text,
+                "missing": missing,
+                "unexpected": unexpected,
+                "detected": detected_raw,
+            })
+        else:
+            passed += 1
+    return {"total": len(cases), "passed": passed, "failures": failures}
+
+
 def main() -> int:
     import numpy as np
     from ai_edge_litert.interpreter import Interpreter
@@ -417,6 +589,7 @@ def main() -> int:
     parser.add_argument("--max-lang-mb", type=float, default=6.5)
     parser.add_argument("--check-thresholds", type=Path)
     parser.add_argument("--eval-report", type=Path)
+    parser.add_argument("--smoke-suite", type=Path)
     parser.add_argument("--strict-parity", action="store_true")
     parser.add_argument("--max-mismatches", type=int, default=0)
     parser.add_argument("--borderline-margin", type=float, default=0.35)
@@ -430,6 +603,7 @@ def main() -> int:
 
     base_archive_mb = None
     if args.base_archive is not None:
+        verify_tar_archive(args.base_archive, BASE_REQUIRED_FILES)
         base_archive_mb = args.base_archive.stat().st_size / (1024 * 1024)
         if base_archive_mb > args.max_base_mb:
             raise ValueError(f"Base archive {base_archive_mb:.2f} MB exceeds {args.max_base_mb:.2f} MB")
@@ -484,6 +658,7 @@ def main() -> int:
         l_archive_mb = None
         if args.lang_archives_dir is not None:
             arc = args.lang_archives_dir / f"contauri-mwe-lang-{lang}-{args.version}.tar.gz"
+            verify_tar_archive(arc, LANG_REQUIRED_FILES)
             l_archive_mb = arc.stat().st_size / (1024 * 1024)
             if l_archive_mb > args.max_lang_mb:
                 raise ValueError(f"{lang} archive {l_archive_mb:.2f} MB exceeds {args.max_lang_mb:.2f} MB")
@@ -683,6 +858,13 @@ def main() -> int:
     ls = sorted(neural_lats)
     p50 = ls[len(ls) // 2] if ls else 0.0
     p95 = ls[min(len(ls) - 1, math.ceil(0.95 * len(ls)) - 1)] if ls else 0.0
+    smoke_result = None
+    if args.smoke_suite is not None:
+        tok = StandaloneMbpeTokenizer(args.base_dir / "mwe_bpe.bin")
+        smoke_result = run_smoke_suite(
+            args.smoke_suite, tok, matchers, emb_readers, core_emb, lang_cfgs,
+            lo, lo_in, lo_out, hi, hi_in, hi_out, tau, ov_max,
+        )
     metrics = {
         "schemaVersion": SCHEMA_VERSION,
         "version": args.version,
@@ -706,10 +888,15 @@ def main() -> int:
         "neuralP95Ms": round(p95, 2),
         "mismatches": mismatches,
     }
+    if smoke_result is not None:
+        metrics["smokeSuite"] = smoke_result
     print(json.dumps(metrics, indent=2))
     if args.write_metrics is not None:
         args.write_metrics.parent.mkdir(parents=True, exist_ok=True)
         args.write_metrics.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
+    if smoke_result is not None and smoke_result["failures"]:
+        print(f"FAIL: {len(smoke_result['failures'])}/{smoke_result['total']} smoke suite failures", file=sys.stderr)
+        return 1
     if args.strict_parity:
         fatal = [m for m in mismatches if m["kind"] != "phrases"]
         phrase_diffs = [m for m in mismatches if m["kind"] == "phrases"]

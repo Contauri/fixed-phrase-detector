@@ -32,6 +32,19 @@ for req in "${FILES[@]}"; do
 done
 
 (cd "$PACK_DIR" && sha256sum -c SHA256SUMS.txt)
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+python3 - "$REPO_ROOT" "$PACK_DIR" "$TAG" "${LANGS[@]}" <<'PY'
+import sys
+from pathlib import Path
+
+repo_root, pack_dir, tag, *langs = sys.argv[1:]
+sys.path.insert(0, str(Path(repo_root) / "tool"))
+vrp = __import__("verify-release-pack")
+vrp.verify_tar_archive(Path(pack_dir) / f"contauri-mwe-base-{tag}.tar.gz", vrp.BASE_REQUIRED_FILES)
+for lang in langs:
+    vrp.verify_tar_archive(Path(pack_dir) / f"contauri-mwe-lang-{lang}-{tag}.tar.gz", vrp.LANG_REQUIRED_FILES)
+print(f"Verified clean tar archives for {tag} ({len(langs)} langs)")
+PY
 BASE_SHA="$(awk -v f="$BASE_ASSET" '$2 == f {print $1}' "$SUMS")"
 NOTES="Modular 12-language UnifiedMweV4 release (${BASE_ASSET}, SHA-256 ${BASE_SHA}) with per-language EMB4 v1 embeddings, single-language MWE1 v1 Stage 1 slices, and thresholds."
 

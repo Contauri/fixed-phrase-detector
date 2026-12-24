@@ -521,3 +521,45 @@ class BinaryStage1Matcher:
         for v in found.values():
             v.pop("_prio", None)
         return list(found.values())
+
+
+def _is_semicolon_token(tok: dict) -> bool:
+    return bool(tok.get("isPunct")) and ";" in str(tok.get("form", ""))
+
+
+def split_semicolon_clauses(tokens: list[dict]) -> list[list[dict]]:
+    """Split a tokenized sentence into non-empty clauses delimited by ';' punctuation tokens."""
+    if not any(_is_semicolon_token(t) for t in tokens):
+        return [tokens] if tokens else []
+    clauses: list[list[dict]] = []
+    cur: list[dict] = []
+    for tok in tokens:
+        if _is_semicolon_token(tok):
+            if cur:
+                clauses.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        clauses.append(cur)
+    return clauses
+
+
+def clause_slice_for(tokens: list[dict], tap_index: int) -> list[dict]:
+    """Return the ';'-delimited clause containing tap_index, mirroring SentencePhraseResolver.kt."""
+    if not tokens or tap_index < 0 or tap_index >= len(tokens):
+        return tokens
+    if not any(_is_semicolon_token(t) for t in tokens):
+        return tokens
+    start = 0
+    for i in range(tap_index, -1, -1):
+        if _is_semicolon_token(tokens[i]):
+            start = i + 1
+            break
+    end = len(tokens)
+    for i in range(tap_index + 1, len(tokens)):
+        if _is_semicolon_token(tokens[i]):
+            end = i
+            break
+    sliced = tokens[start:end]
+    return sliced if sliced else tokens

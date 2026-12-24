@@ -18,7 +18,7 @@ from emb4_binary import Emb4Reader, compile_emb4_bytes, verify_emb4_bytes  # noq
 from mbpe_tokenizer import StandaloneMbpeTokenizer  # noqa: E402
 from mbpe_v3 import compile_mbpe_v3_bytes, verify_mbpe_v3_bytes  # noqa: E402
 from stage1_binary import Mwe1Reader, compile_language_slice, verify_mwe1_bytes, write_mwe1_bundle  # noqa: E402
-from stage1_matcher import BinaryStage1Matcher, FLEX_REVERSIBLE_LANGS, norm_word, tokenize_surface  # noqa: E402
+from stage1_matcher import BinaryStage1Matcher, FLEX_REVERSIBLE_LANGS, clause_slice_for, norm_word, split_semicolon_clauses, tokenize_surface  # noqa: E402
 
 verify_mod = __import__("verify-release-pack")
 
@@ -451,6 +451,77 @@ class TestStage1Emb4MbpeAndConfig(unittest.TestCase):
             es_m = BinaryStage1Matcher("es", Mwe1Reader(p_es).slice_for("es"))
             self.assertEqual(len(pt_m.match_tokens(tokenize_surface("Ela deu-se conta"))), 1)
             self.assertEqual(len(es_m.match_tokens(tokenize_surface("dándose cuenta"))), 1)
+
+    def test_semicolon_clause_slice_and_split(self) -> None:
+        toks = tokenize_surface("He had given up; he had lost desire; he left.")
+        clauses = split_semicolon_clauses(toks)
+        self.assertEqual(len(clauses), 3)
+        self.assertEqual([t["form"] for t in clauses[0]], ["He", "had", "given", "up"])
+        self.assertEqual([t["form"] for t in clauses[1]], ["he", "had", "lost", "desire"])
+        self.assertEqual([t["form"] for t in clauses[2]], ["he", "left", "."])
+        tap_idx = next(i for i, t in enumerate(toks) if t["form"] == "given")
+        self.assertEqual([t["form"] for t in clause_slice_for(toks, tap_idx)], ["He", "had", "given", "up"])
+        self.assertEqual(clause_slice_for(toks, -1), toks)
+        self.assertEqual(clause_slice_for(toks, 999), toks)
+
+    def test_verify_tar_archive_rejects_hidden_nested_symlink_and_mismatch(self) -> None:
+        import io
+        import tarfile
+
+        expected = ("a.bin", "b.json")
+
+        def make_tar(path: Path, entries: list[tuple[str, bytes, int]]) -> None:
+            with tarfile.open(path, "w:gz") as tf:
+                for name, data, mtype in entries:
+                    info = tarfile.TarInfo(name=name)
+                    info.type = mtype
+                    if mtype == tarfile.SYMTYPE:
+                        info.linkname = "a.bin"
+                        tf.addfile(info)
+                    else:
+                        info.size = len(data)
+                        tf.addfile(info, io.BytesIO(data))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            clean = d / "clean.tar.gz"
+            make_tar(clean, [("a.bin", b"1", tarfile.REGTYPE), ("b.json", b"{}", tarfile.REGTYPE)])
+            verify_mod.verify_tar_archive(clean, expected)
+
+            bad_cases = [
+                ("appledouble", [("a.bin", b"1", tarfile.REGTYPE), ("b.json", b"{}", tarfile.REGTYPE), ("._a.bin", b"x", tarfile.REGTYPE)]),
+                ("dsstore", [("a.bin", b"1", tarfile.REGTYPE), ("b.json", b"{}", tarfile.REGTYPE), (".DS_Store", b"x", tarfile.REGTYPE)]),
+                ("nested", [("sub/a.bin", b"1", tarfile.REGTYPE), ("b.json", b"{}", tarfile.REGTYPE)]),
+                ("parent", [("../a.bin", b"1", tarfile.REGTYPE), ("b.json", b"{}", tarfile.REGTYPE)]),
+                ("symlink", [("a.bin", b"", tarfile.SYMTYPE), ("b.json", b"{}", tarfile.REGTYPE)]),
+                ("missing", [("a.bin", b"1", tarfile.REGTYPE)]),
+                ("extra", [("a.bin", b"1", tarfile.REGTYPE), ("b.json", b"{}", tarfile.REGTYPE), ("c.txt", b"x", tarfile.REGTYPE)]),
+                ("duplicate", [("a.bin", b"1", tarfile.REGTYPE), ("a.bin", b"1", tarfile.REGTYPE), ("b.json", b"{}", tarfile.REGTYPE)]),
+            ]
+            for label, entries in bad_cases:
+                p = d / f"{label}.tar.gz"
+                make_tar(p, entries)
+                with self.assertRaises(ValueError, msg=label):
+                    verify_mod.verify_tar_archive(p, expected)
+
+    def test_real_book_smoke_suite_schema_and_coverage(self) -> None:
+        smoke_path = REPO_ROOT / "eval" / "real_book_smoke.json"
+        cases = json.loads(smoke_path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(cases), 18)
+        ids = set()
+        langs = set()
+        for case in cases:
+            cid = case["id"]
+            self.assertNotIn(cid, ids)
+            ids.add(cid)
+            lang = case["lang"]
+            self.assertIn(lang, verify_mod.ALL_12)
+            langs.add(lang)
+            self.assertTrue(str(case["text"]).strip())
+            self.assertTrue(case.get("must_detect") or case.get("must_not_detect"))
+            if case.get("clause_split"):
+                self.assertTrue(case.get("tap_word"))
+        self.assertEqual(langs, set(verify_mod.ALL_12))
 
 
 if __name__ == "__main__":

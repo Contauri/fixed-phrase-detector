@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import sys
@@ -84,13 +85,22 @@ def add_regular_file(tf: tarfile.TarFile, src: Path, arcname: str) -> None:
     info.gid = 0
     info.uname = ""
     info.gname = ""
+    info.mtime = 0
     with src.open("rb") as fh:
         tf.addfile(info, fh)
 
 
+def write_deterministic_targz(archive_path: Path, src_dir: Path, files: tuple[str, ...]) -> None:
+    with archive_path.open("wb") as raw_fh:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+            with tarfile.open(fileobj=gz_fh, mode="w") as tf:
+                for req in files:
+                    add_regular_file(tf, src_dir / req, req)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="v8")
+    parser.add_argument("--version", default="v9")
     parser.add_argument("--modular-dir", required=True, type=Path)
     parser.add_argument("--source-fixture", required=True, type=Path)
     parser.add_argument("--thresholds", type=Path, default=REPO_ROOT / "config" / "thresholds.json")
@@ -267,17 +277,13 @@ def main() -> int:
 
     base_archive_name = f"contauri-mwe-base-{args.version}.tar.gz"
     base_archive_path = out_dir / base_archive_name
-    with tarfile.open(base_archive_path, "w:gz") as tf:
-        for req in verify_mod.BASE_REQUIRED_FILES:
-            add_regular_file(tf, base_dir / req, req)
+    write_deterministic_targz(base_archive_path, base_dir, verify_mod.BASE_REQUIRED_FILES)
 
     lang_archive_names: list[str] = []
     for lang in ALL_12:
         name = f"contauri-mwe-lang-{lang}-{args.version}.tar.gz"
         lang_archive_names.append(name)
-        with tarfile.open(out_dir / name, "w:gz") as tf:
-            for req in verify_mod.LANG_REQUIRED_FILES:
-                add_regular_file(tf, langs_dir / lang / req, req)
+        write_deterministic_targz(out_dir / name, langs_dir / lang, verify_mod.LANG_REQUIRED_FILES)
 
     metrics_path = out_dir / "metrics.json"
     sys.argv = [
